@@ -851,9 +851,15 @@ def load_baseline(repo: Path, override: Optional[str]) -> str:
 # ── report ────────────────────────────────────────────────────────────────────
 
 def _finding(fid, severity, category, title, description, location, evidence=""):
+    loc = location or ""
+    parts = loc.split(":")
+    workflow = parts[0] if parts else None
+    step = parts[1] if len(parts) > 1 else None
     return {"id": fid, "severity": severity, "category": category,
             "title": title, "description": description,
-            "location": location, "evidence": evidence}
+            "location": location, "evidence": evidence,
+            # native fields for dashboards (schema permits additionalProperties)
+            "workflow": workflow, "step": step}
 
 
 def _findings_from_diffs(
