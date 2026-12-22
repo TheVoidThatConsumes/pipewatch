@@ -2285,6 +2285,113 @@ def audit_action_intel(repo: Path, token: Optional[str] = None) -> ActionIntel:
     return result
 
 
+# ── ref confusion / impostor commits ─────────────────────────────────────────
+
+# A commit SHA pinned for two different repositories is the offline signature
+# of a confused or impersonated action ref. Grouping is linear in the number
+# of uses: refs; these caps only bound the evidence/finding size, they are not
+# needed for correctness.
+_MAX_CONFUSION_GROUP_REFS = 500
+_MAX_CONFUSION_FINDINGS = 100
+
+
+def _pinned_sha(uses_ref: str) -> Optional[str]:
+    """The full commit SHA a uses: ref is pinned to (lowercased), or None."""
+    if not isinstance(uses_ref, str) or "@" not in uses_ref:
+        return None
+    pin = uses_ref.rpartition("@")[2].strip()
+    return pin.lower() if _SHA_RE.match(pin) else None
+
+
+def _ref_location(ref: ActionRef) -> str:
+    return _uses_location(ref.path, ref.job, ref.step_index)
+
+
+def _short_text(text: str, limit: int = _MAX_ACTION_NAME_CHARS) -> str:
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def audit_ref_confusion(refs: list[ActionRef]) -> list[dict]:
+    """Flag one commit SHA pinned under two different repository identities.
+
+    This is the only ref-confusion case that is provable offline: a commit
+    belongs to one repository history, so ``owner/repo@<sha>`` and
+    ``other/repo@<sha>`` cannot both be the action they claim to be. The
+    benign explanation (a fork shares the commit object) still needs a human
+    to verify the owner. Subdirectories and case variants of one repository
+    are not a conflict.
+
+    Tag/branch aliases are deliberately NOT judged here: ``@v4`` vs
+    ``@v4.2.2`` is normal, and whether a renamed repository's ``@v1`` is the
+    same ref needs network resolution. Only SHA identity is compared. The
+    same-file sub-case (one file pinning the SHA for two different actions)
+    is reported inside the same SHA finding instead of as a second finding.
+    """
+    by_sha: dict[str, dict[str, list[ActionRef]]] = {}
+    for ref in refs:
+        sha = _pinned_sha(ref.uses_ref)
+        if sha is None:
+            continue
+        repo_id = _action_repo(ref.action).lower()
+        by_sha.setdefault(sha, {}).setdefault(repo_id, []).append(ref)
+
+    findings: list[dict] = []
+    groups = [sha for sha in sorted(by_sha) if len(by_sha[sha]) >= 2]
+    emitted = groups[:_MAX_CONFUSION_FINDINGS]
+    dropped = len(groups) - len(emitted)
+    for sha in emitted:
+        repos = by_sha[sha]
+        repo_counts = {rid: len(items) for rid, items in repos.items()}
+        repo_text = ", ".join(
+            f"{_short_text(rid)}({repo_counts[rid]})" for rid in sorted(repo_counts))
+        instances = sorted(
+            (r for items in repos.values() for r in items),
+            key=lambda r: (r.path, r.job, r.step_index, r.uses_ref.lower()))
+        truncated = len(instances) > _MAX_CONFUSION_GROUP_REFS
+        instances = instances[:_MAX_CONFUSION_GROUP_REFS]
+
+        per_file: dict[str, set[str]] = {}
+        for ref in instances:
+            per_file.setdefault(ref.path, set()).add(
+                _action_repo(ref.action).lower())
+        same_file = sorted(p for p, ids in per_file.items() if len(ids) > 1)
+
+        unique_refs = sorted({r.uses_ref for r in instances})
+        refs_text = ", ".join(_short_text(r) for r in unique_refs[:10])
+        if len(unique_refs) > 10:
+            refs_text += " …"
+        evidence = (f"sha={sha}  repositories={repo_text}  "
+                    f"instances={len(instances)}  refs={refs_text}")
+        if same_file:
+            evidence += f"  same-file={', '.join(same_file[:5])}"
+        if truncated:
+            evidence += "  (instance list truncated)"
+
+        description = (
+            f"Commit {sha[:12]}… is pinned for {len(repos)} different "
+            f"repositories ({repo_text}). A commit SHA belongs to one "
+            "repository history, so at least one of these pins is confused or "
+            "impersonating another action -- a swapped uses: target keeping "
+            "the old pin runs different code than the name suggests. A fork "
+            "sharing the commit object is the benign explanation: verify the "
+            "owner."
+        )
+        if same_file:
+            description += (
+                " " + ", ".join(same_file[:5])
+                + " pin(s) the same SHA for more than one action in one file.")
+        findings.append(_finding(
+            f"PW-CONF-{len(findings)+1:03d}", "HIGH", "invalid-pin",
+            f"Commit SHA shared across repositories: {sha[:12]}…",
+            description, _ref_location(instances[0]), evidence,
+        ))
+    if dropped and findings:
+        findings[-1]["evidence"] += (
+            f"  (finding cap {_MAX_CONFUSION_FINDINGS} reached: "
+            f"{dropped} more SHA group(s) not reported)")
+    return findings
+
+
 # ── runner environment ────────────────────────────────────────────────────────
 
 @dataclass
@@ -2984,14 +3091,20 @@ def cmd_scan(args):
     _exit_for_findings(findings, args.fail_on)
 
 
-def _run_verify_shas(repo: Path, token: Optional[str]) -> list[dict]:
+def _run_verify_shas(repo: Path, token: Optional[str], lookup=None,
+                     skip_keys=frozenset()) -> list[dict]:
     """Lazy-import the network-isolated verify module only when
     --verify-shas is actually requested (pipewatch.py itself must have
     zero network-capable imports — this keeps it that way at both the
     static-grep and the "only imported when opted into" level). Fails
     loudly on VerifyNetworkError rather than letting a network problem
     masquerade as a clean scan. A checkout without pipewatch_verify.py is a
-    clean tool error (exit 2), never a traceback."""
+    clean tool error (exit 2), never a traceback.
+
+    `lookup` is the bounded session shared with the impostor check (one
+    query per pin); `skip_keys` are pins the impostor check already reported
+    as HIGH, so one problem never produces two findings.
+    """
     try:
         from pipewatch_verify import verify_pinned_shas, VerifyNetworkError
     except ImportError:
@@ -3001,27 +3114,89 @@ def _run_verify_shas(repo: Path, token: Optional[str]) -> list[dict]:
             repo, find_pipeline_files, _is_sha_pinned, _finding,
             token=token, _version=__version__,
             read_file=_read_pipeline_file, load_yaml=_load_yaml,
+            lookup=lookup, skip_keys=skip_keys,
         )
     except VerifyNetworkError as e:
         _die(f"--verify-shas could not reach GitHub's API: {e}")
 
 
+def _commit_lookup(token: Optional[str]):
+    """One bounded lookup session shared by the PW-IMP and PW-SHA checks.
+
+    Returns None when pipewatch_verify.py is absent; callers degrade to a
+    warning (or, for --verify-shas, the existing clean tool error).
+    """
+    try:
+        from pipewatch_verify import CommitLookup
+    except ImportError:
+        return None
+    return CommitLookup(token=token, version=__version__)
+
+
+def _run_impostor_commits(refs, lookup) -> tuple[list[dict], list[str]]:
+    """Lazy-import the network module for the opt-in impostor-commit check.
+
+    Same isolation as --verify-shas: nothing network-capable is imported
+    unless --token or --verify-shas was passed. The check is additive --
+    API/network failures come back as report warnings, never a hard error --
+    and the token only ever travels in the request header, never into a
+    finding or warning.
+    """
+    try:
+        from pipewatch_verify import verify_impostor_commits
+    except ImportError:
+        return [], ["impostor-commit check skipped: pipewatch_verify.py is not available"]
+    return verify_impostor_commits(refs, _finding, lookup=lookup)
+
+
+def _merge_warnings(warnings: list[str], extra: list[str]) -> None:
+    for message in extra:
+        if message not in warnings:
+            warnings.append(message)
+
+
 def _audit_uses(repo: Path, *, token: Optional[str], verify_shas: bool = False,
                 verify_token: Optional[str] = None) -> tuple[list[dict], list[str]]:
-    """Pin audit + action intelligence, deduplicated.
+    """Pin audit + action intelligence + ref confusion, deduplicated.
 
     A ref that produced an action-intelligence finding (PW-ACT-*) does not
     also produce the generic mutable-pin finding (PW-PIN-*): the ACT finding
     carries the pin state in its evidence, so the same ref is reported once.
+    The offline ref-confusion check (PW-CONF-*) and the opt-in network
+    impostor check (PW-IMP-*) are distinct facts and are kept alongside ACT.
+
+    When --verify-shas runs too, PW-IMP and PW-SHA share one bounded lookup
+    session: a pin is queried once, and a pin already reported as an impostor
+    is not reported again as PW-SHA (one HIGH per problem).
+
+    The network checks only run when --token or --verify-shas was passed
+    explicitly (an ambient GITHUB_TOKEN alone never triggers them).
     Returns (findings, warnings).
     """
+    refs = collect_action_refs(repo)
     pinning = audit_pinning(repo)
     intel = audit_action_intel(repo, token=token)
     pinning = [p for p in pinning if p.uses_ref not in intel.flagged_refs]
-    findings = intel.findings + _findings_from_pinning(pinning)
+    findings = (intel.findings + audit_ref_confusion(refs)
+                + _findings_from_pinning(pinning))
+    warnings = list(intel.warnings)
+    lookup = None
+    if token is not None or verify_shas:
+        lookup = _commit_lookup(token or verify_token)
+        if lookup is None:
+            warnings.append("impostor-commit check skipped: "
+                            "pipewatch_verify.py is not available")
+        else:
+            impostor, impostor_warnings = _run_impostor_commits(refs, lookup)
+            findings += impostor
+            _merge_warnings(warnings, impostor_warnings)
     if verify_shas:
-        findings += _run_verify_shas(repo, verify_token)
-    return findings, intel.warnings
+        findings += _run_verify_shas(
+            repo, verify_token, lookup=lookup,
+            skip_keys=(lookup.missing if lookup is not None else frozenset()))
+    if lookup is not None:
+        _merge_warnings(warnings, lookup.warnings)
+    return findings, warnings
 
 
 def cmd_pin_audit(args):
@@ -3080,20 +3255,42 @@ def cmd_audit(args):
 
     diffs = diff_pipeline_files(repo, commit)
     steps = diff_fingerprints(repo, commit)
+    refs = collect_action_refs(repo)
     pinning = audit_pinning(repo)
     intel = audit_action_intel(repo, token=getattr(args, "token", None))
+    confusion = audit_ref_confusion(refs)
     static_findings = static_analysis(repo)
+
+    warnings = list(intel.warnings)
+    impostor: list[dict] = []
+    lookup = None
+    if args.token is not None or args.verify_shas:
+        lookup = _commit_lookup(args.token or os.environ.get("GITHUB_TOKEN"))
+        if lookup is None:
+            warnings.append("impostor-commit check skipped: "
+                            "pipewatch_verify.py is not available")
+        else:
+            impostor, impostor_warnings = _run_impostor_commits(refs, lookup)
+            _merge_warnings(warnings, impostor_warnings)
 
     kept_pinning = [p for p in pinning if p.uses_ref not in intel.flagged_refs]
     specific_findings = (
         _findings_from_steps(steps)
         + intel.findings
+        + confusion
+        + impostor
         + _findings_from_pinning(kept_pinning)
         + static_findings
     )
+    verify_findings: list[dict] = []
     if args.verify_shas:
-        specific_findings += _run_verify_shas(
-            repo, args.token or os.environ.get("GITHUB_TOKEN"))
+        verify_findings = _run_verify_shas(
+            repo, args.token or os.environ.get("GITHUB_TOKEN"),
+            lookup=lookup,
+            skip_keys=(lookup.missing if lookup is not None else frozenset()))
+        specific_findings += verify_findings
+    if lookup is not None:
+        _merge_warnings(warnings, lookup.warnings)
 
     # "files already explained" for the pipeline-file-change fallback:
     # built from raw per-detector results, NOT from other findings'
@@ -3110,12 +3307,14 @@ def cmd_audit(args):
         {c.path for c in steps}
         | {p.path for p in pinning}
         | intel.flagged_paths
+        | {f["location"].split("::", 1)[0] for f in confusion + impostor}
         | {f["location"].split("::", 1)[0] for f in static_findings}
+        | {f["location"].split("::", 1)[0] for f in verify_findings}
         | {f["location"] for f in refused}
     )
     findings = specific_findings + _findings_from_diffs(diffs, explained) + refused
 
-    _emit(build_report(findings, repo, commit, intel.warnings),
+    _emit(build_report(findings, repo, commit, warnings),
           args.json, args.verbose)
     _exit_for_findings(findings, args.fail_on)
 
@@ -3166,7 +3365,8 @@ def main():
                            help="Verify pinned SHAs exist via GitHub API.")
             s.add_argument("--token", metavar="TOKEN",
                            help="GitHub PAT (or set GITHUB_TOKEN for --verify-shas). "
-                                "A token also enables the archived-action API check.")
+                                "A token also enables the archived-action and "
+                                "impostor-commit API checks.")
 
     def _output_args(s):
         s.add_argument("--verbose", "-v", action="store_true")

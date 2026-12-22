@@ -20,6 +20,7 @@ CI/CD pipelines are high-value targets, given that they run with elevated permis
 | **Mutable action pins** | uses: references not locked to a full commit SHA -- tags like v3 can be silently overwritten by a supply-chain attacker |
 | **Action reputation** | Typosquatted/lookalike action names, known-vulnerable action versions and archived actions, from bundled offline datasets (an optional `--token` check adds GitHub's live `archived` flag) |
 | **Invalid pinned SHAs** | Pinned SHAs that do not exist in the upstream action repo (typos, deleted commits, fork SHAs) |
+| **Impostor commits / ref confusion** | One commit SHA pinned for two different repositories (offline), or -- with `--token`/`--verify-shas` -- a SHA-pinned action whose commit does not exist in the repository it claims to come from (GitHub API 404) |
 | **Unsafe workflow_run chains** | Write-permissioned workflows triggered indirectly by external pull requests or issues, creating a privilege escalation path |
 | **Self-hosted runners** | Non-ephemeral runners that persist state between runs and are not managed by GitHub |
 | **Checkout credential leakage** | `actions/checkout` leaves its token in the workspace git config (v5 and earlier) or `$RUNNER_TEMP` (v6+); a later `actions/upload-artifact` or `actions/cache` save in the same job that reaches that directory can package it into the artifact or cache. For the workspace case, upload-artifact must include hidden files or name `.git` |
@@ -124,11 +125,13 @@ The same pass runs the action-reputation checks (`PW-ACT-*`), all offline by def
 
 A ref already reported by a `PW-ACT-*` finding is not repeated as a generic `PW-PIN-*` mutable-pin finding -- the pin state is folded into the ACT finding's evidence. Dataset freshness is checked against each file's `checked` date; stale data produces a `warnings` entry in the report (and a coverage-gap finding if a dataset is missing or unusable).
 
+The same pass runs the ref-confusion checks. Offline (`PW-CONF-*`), only the provable case is flagged: one commit SHA pinned for two different repository identities anywhere in the repo. A commit belongs to one repository history, so at least one pin is confused or impersonating another action (a fork sharing the commit object is the benign explanation -- verify the owner). Subdirectories and case variants of one repository, different SHAs for one action, and tag aliases like `@v4` vs `@v4.2.2` are not flagged; the same-file variant (one file pinning the SHA for two different actions) is reported inside the same finding rather than as a second one. With `--token` or `--verify-shas`, each SHA-pinned GitHub action is checked with `GET /repos/{owner}/{repo}/commits/{sha}` (`PW-IMP-*`): a 404 means the commit does not exist in that repository (impostor commit, HIGH), while 403/429/5xx and network failures become report warnings. When `--verify-shas` also runs, both checks share one bounded lookup session: a pin is queried once and reported once (`PW-IMP` owns the 404, `PW-SHA` skips it). Lookups are deduplicated and capped at 25 per run, time out after 10 seconds per request under a 60-second overall budget, only follow redirects to the same HTTPS origin, and the token never appears in the output.
+
 ```
 pipewatch pin-audit [--repo PATH] [--verify-shas] [--token TOKEN] [--verbose] [--json]
 ```
 
-Rate limit: 60 requests/hr unauthenticated, 5000/hr with `--token` or `GITHUB_TOKEN`. API calls are deduplicated -- the same `owner/repo@sha` is only verified once. Findings are **not** deduplicated: if the same invalid SHA appears across multiple files or jobs, each affected step produces its own finding so the full scope of a compromised action is visible.
+Rate limit: 60 requests/hr unauthenticated, 5000/hr with `--token` or `GITHUB_TOKEN`. API calls are deduplicated -- the same `owner/repo@sha` is only verified once -- and the network checks share a 25-lookup cap per run. Findings are **not** deduplicated across steps: if the same invalid SHA appears across multiple files or jobs, each affected step produces its own finding so the full scope of a compromised action is visible (ref-confusion findings instead group all instances of one SHA into a single finding).
 
 ---
 
@@ -194,6 +197,8 @@ pipewatch init-runner [--snapshot-path PATH]
 | `PW-CHAIN-NNN` | Unsafe workflow_run chain | HIGH |
 | `PW-PIN-NNN` | Unpinned action reference | MEDIUM |
 | `PW-SHA-NNN` | Pinned SHA not found in upstream repo | HIGH |
+| `PW-CONF-NNN` | Same commit SHA pinned for different repositories (offline ref confusion) | HIGH |
+| `PW-IMP-NNN` | SHA-pinned commit not found in its repository (opt-in network) | HIGH |
 | `PW-ACT-NNN` | Action reputation: lookalike name / known-vulnerable version / archived | HIGH / MEDIUM |
 | `PW-DATA-NNN` | Bundled action dataset unavailable -- checks did not run (`non_scored` coverage gap) | INFO |
 | `PW-RUNNER-NNN` | Self-hosted runner | INFO |

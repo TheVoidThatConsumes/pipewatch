@@ -728,4 +728,198 @@ registered categories), `pipewatch audit --json .` + gate on this repo,
 and a wheel build confirming `pipewatch_data/*.json` is included and
 loads from the installed wheel layout (wheel unzipped outside the repo).
 
+---
+
+## Addendum 9 (Dec 22 2026) — PW-I3: impostor commits / ref confusion
+
+Two ref-confusion checks over the same `uses:` walk the pin audit and
+action intelligence already share (`_iter_uses_refs` /
+`collect_action_refs`): an offline structural check (`PW-CONF-*`) that
+runs on the default path, and an opt-in network confirmation
+(`PW-IMP-*`) isolated in `pipewatch_verify.py`.
+
+### Categories (taxonomy is controller-owned)
+
+Both rules reuse the registered `invalid-pin` slug ("Pinned reference
+does not exist upstream."), which already lists `pipewatch` in
+`used_by`. The vendored `categories.json` was **not** edited. If the
+controller prefers a distinct slug for impostor commits, that is a
+taxonomy proposal, not a code dependency.
+
+### Offline rule semantics (`PW-CONF-*`)
+
+- Every GitHub-hosted `uses:` ref (step-level and job-level reusable
+  workflows) with a full 40/64-hex pin is collected. Repository identity
+  is `owner/repo` lowercased; subdirectory actions share their
+  repository's identity.
+- The only offline-provable confusion is flagged: **one commit SHA
+  pinned for two or more different repository identities anywhere in the
+  repo**. A commit belongs to one repository history, so at least one pin
+  cannot be the action it claims to be. Severity HIGH; one finding per
+  SHA, all refs/locations grouped in its evidence.
+- The same-file sub-case (one file pinning the SHA for two different
+  actions) is annotated inside that same finding (`same-file=...`) rather
+  than emitted as a second finding for the same SHA.
+- Deliberately **not** flagged: `@v4` vs `@v4.2.2` (normal alias),
+  different SHAs for one action, `actions/cache` vs `actions/cache/save`
+  (same repo), and case variants of one owner/repo. Tag/branch renames
+  and "same tag, different repo" cannot be decided without resolving
+  refs, i.e. without the network, so they are left to the network rule.
+- Deterministic: SHA groups are sorted, refs inside a group sorted by
+  (path, job, step index, ref), IDs assigned after the sort. `hash_step`
+  and `_STEP_FIELDS` are untouched, so baseline step fingerprints do not
+  change.
+- Bounds: grouping is linear in refs; evidence is capped at 10 refs,
+  500 instances per SHA and 100 findings, with a "truncated" note.
+
+### Network rule semantics (`PW-IMP-*`, opt-in)
+
+- Gate: only when `--token` or `--verify-shas` was passed. An ambient
+  `GITHUB_TOKEN` alone never triggers it (same rule as the archived
+  lookup); under `--verify-shas` the env token is used for auth exactly
+  as before.
+- For each unique, case-insensitive `owner/repo` + SHA pair:
+  `GET /repos/{owner}/{repo}/commits/{sha}` with the token in the
+  `Authorization` header only. A 404 is an impostor commit: `PW-IMP-*`,
+  HIGH, `invalid-pin`, one finding per SHA grouping every affected ref.
+- 403/429/5xx, refused redirects and network failures are report
+  `warnings`; this check never crashes and never turns "couldn't check"
+  into a clean result. The existing `--verify-shas` `PW-SHA-*` path
+  keeps its documented fail-loud behavior, unchanged.
+- Deduplicated lookups, capped at 25 per run (overflow warning), 10 s
+  timeout. Redirects are only followed to the same HTTPS host (urllib
+  forwards `Authorization` across hosts, so a cross-host redirect is
+  refused). owner/repo are validated (`[A-Za-z0-9_.-]`, never `.`/`..`)
+  and URL-quoted; the SHA must be full hex before interpolation. The
+  token is never included in a finding or warning.
+- Lazy import: `pipewatch.py` still has no network imports; the module
+  is imported inside `_run_impostor_commits` only. A checkout without
+  `pipewatch_verify.py` degrades to a warning.
+
+### Dedupe
+
+- `PW-PIN-*` can never collide: it only covers refs that are *not*
+  SHA-pinned, while both confusion rules only consider SHA pins.
+- `PW-ACT-*` findings are kept alongside `PW-CONF-*`/`PW-IMP-*`: they are
+  distinct facts (reputation vs. structural identity), the same
+  precedent as keeping `PW-SHA-*` next to ACT. Within each rule there is
+  at most one finding per SHA, and every ref appears in at most one
+  finding of that rule.
+
+### Residual risks
+
+- A fork shares the commit object with its upstream, so the offline rule
+  can flag a legitimate fork pin; a human must check the owner. It can
+  also miss a swapped ref when the two actions are pinned to *different*
+  SHAs (nothing is provable offline then).
+- Tag/branch aliases and repo renames are not resolved offline.
+- GitHub returns 404 for private repositories the token cannot see, so
+  the network rule can flag a pin that is actually valid but inaccessible.
+- Rate limiting or an outage downgrades the network rule to warnings: the
+  report then says the check did not run, but nothing is verified.
+- Lookups beyond the 25 cap are not checked (warning emitted).
+- SHA-1 collision resistance is assumed; a full 40-hex pin is treated as
+  an identity, like everywhere else in the tool.
+
+### Version
+
+Stays 0.9.0: the repo convention (PW-I2) keeps further features in the
+same unreleased version until the release cut.
+
+### Verified
+
+`python3 -m pytest -q` (full suite; new tests cover offline positive and
+negatives -- same SHA one repo, different SHAs, tag aliases -- same-file
+annotation, grouping/dedupe, deterministic ordering, mocked network
+200/404/403/429/500/network error, redirect refusal, path-traversal
+rejection, lookup cap, token opt-in gating, token never in output,
+schema-valid envelope and registered category), `pipewatch audit --json .`
++ `scripts/gate_report.py` on this repo.
+
+---
+
+## Addendum 10 (Dec 22 2026) — PW-I3 review follow-up (CONCERNS)
+
+An independent review of Addendum 9 returned CONCERNS. All items are
+fixed in the working tree; this addendum supersedes the conflicting
+sentences in Addendum 9 (they are left in place as history).
+
+### 1. One lookup, one HIGH finding for PW-SHA + PW-IMP
+
+`pipewatch_verify.CommitLookup` is now the single bounded,
+deduplicated presence session. `pin-audit --verify-shas` and
+`audit --verify-shas` create **one** instance and pass it to both
+`verify_impostor_commits` and `verify_pinned_shas`:
+
+- one HTTP request per (owner/repo lowercased, SHA lowercased) -- the
+  PW-SHA path no longer calls a second endpoint for a pin PW-IMP already
+  queried (both now use `GET /repos/{owner}/{repo}/commits/{sha}`);
+- PW-IMP runs first and owns the 404 finding; `verify_pinned_shas` gets
+  `skip_keys=lookup.missing`, so the same pin is never also a PW-SHA
+  HIGH. `PW-SHA` still reports pins the impostor check did not cover.
+- `verify_pinned_shas` is bounded too: called without a shared lookup it
+  creates its own `CommitLookup` (25 lookups by default), so the old
+  uncapped path no longer exists. Cap/time-budget refusals are skipped
+  with a warning (never a silent clean result); real network errors
+  still fail loudly as documented.
+- Both `_audit_uses` and `cmd_audit` merge `lookup.warnings` into the
+  report. Addendum 9's "kept alongside ... like PW-SHA" sentence applies
+  only to ACT; PW-SHA and PW-IMP are now deduplicated.
+
+### 2. Audit wiring is now tested end-to-end
+
+`test_audit_end_to_end_conf_and_imp` runs `cmd_audit --json` against a
+baselined repo where a step-less reusable-workflow file gets both a
+PW-CONF and a PW-IMP finding (plus a 403 warning). It asserts both
+findings, the warning, and the absence of a `pipeline-file-change`
+fallback for that file. Mutation-checked: removing `+ confusion`,
+removing `+ impostor`, dropping `impostor_warnings`, or dropping the
+explained-set contribution each makes the test fail.
+
+### 3. Ambient GITHUB_TOKEN is locked out of the network
+
+`test_ambient_github_token_does_not_trigger_network` sets
+`GITHUB_TOKEN` and installs a raising stub for both network checks; it
+exercises `_audit_uses` **and** `cmd_audit` and asserts neither touches
+the network. Mutation-checked: adding the env token to `cmd_audit`'s
+gate makes it fail.
+
+### 4. Redirect-guard wiring is tested
+
+`test_opener_installs_redirect_guard` asserts the handler is in
+`_OPENER.handlers`; `test_open_request_uses_the_guarded_opener` makes
+raw `urllib.request.urlopen` raise and verifies `_open_request` goes
+through the guarded opener. Mutation-checked: `build_opener()` alone and
+`_open_request` -> `urlopen` both fail.
+
+### 5-10. Cheap notes
+
+- **5. Trailing newlines:** `_REPO_PART_RE`/`_SHA_PIN_RE` are now used
+  with `fullmatch` everywhere (`$` in Python also matches before a final
+  newline). Tests cover `"acme\n"` and `<sha>\n`.
+- **6. Non-200 2xx:** only 200 means exists and only 404 means missing;
+  any other status (e.g. 204) is unknown -> warning, never a HIGH
+  impostor finding. Tested.
+- **7. Finding cap:** the 100-finding cap now appends
+  "(finding cap 100 reached: N more SHA group(s) not reported)" to the
+  last finding's evidence, like the per-SHA instance cap. Tested with
+  101 groups.
+- **8. Evidence URLs:** a grouped PW-IMP finding now lists one valid
+  `GET /repos/{owner}/{repo}/commits/{sha}` per repository instead of
+  one malformed comma-joined URL. Tested.
+- **9. Redirect origin:** the guard compares (scheme, host, port) with
+  default ports normalized, not just the hostname, so a port change or
+  an http downgrade is refused. Tested.
+- **10. Overall deadline:** `CommitLookup` has a 60 s total budget
+  checked before each request (documented worst case: budget + one 10 s
+  request timeout). Tested with a zero budget.
+
+### Verified
+
+`python3 -m pytest -q`, `pipewatch audit --json .` and
+`scripts/gate_report.py` on this repo; the seven wiring mutations above
+were each confirmed to turn a test red in a throwaway copy.
+
+
+
 
