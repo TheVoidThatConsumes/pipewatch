@@ -27,7 +27,8 @@ PIPEWATCH_CATEGORIES = {
     "pull-request-target", "script-injection", "permission-misconfig",
     "mutable-pin", "invalid-pin", "workflow-chain", "runner-drift",
     "pipeline-file-change", "workflow-step-tampering", "self-hosted-runner",
-    "coverage-gap", "artifact-integrity",
+    "coverage-gap", "artifact-integrity", "slopsquatting",
+    "known-vulnerability", "dependency-stale",
 }
 
 

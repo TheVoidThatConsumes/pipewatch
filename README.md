@@ -18,6 +18,7 @@ CI/CD pipelines are high-value targets, given that they run with elevated permis
 | **Script injection** | run: blocks and env: blocks that route user-controlled context values into shell commands -- both direct interpolation and the indirect env: VAR -> $VAR pattern are detected |
 | **Permission misconfiguration** | Missing permissions: blocks, write-all scopes, secrets: inherit |
 | **Mutable action pins** | uses: references not locked to a full commit SHA -- tags like v3 can be silently overwritten by a supply-chain attacker |
+| **Action reputation** | Typosquatted/lookalike action names, known-vulnerable action versions and archived actions, from bundled offline datasets (an optional `--token` check adds GitHub's live `archived` flag) |
 | **Invalid pinned SHAs** | Pinned SHAs that do not exist in the upstream action repo (typos, deleted commits, fork SHAs) |
 | **Unsafe workflow_run chains** | Write-permissioned workflows triggered indirectly by external pull requests or issues, creating a privilege escalation path |
 | **Self-hosted runners** | Non-ephemeral runners that persist state between runs and are not managed by GitHub |
@@ -48,7 +49,7 @@ the plain `pipewatch` name on PyPI was not available.)
 pip install git+https://github.com/TheVoidThatConsumes/pipewatch.git
 ```
 
-**Copy into your project** -- download `pipewatch.py` and drop it anywhere in the repo you want to monitor. `--verify-shas` additionally needs its sibling module `pipewatch_verify.py` in the same directory; every other command works with the single file. Install `pyyaml` manually:
+**Copy into your project** -- download `pipewatch.py` (and the `pipewatch_data/` directory next to it) and drop them anywhere in the repo you want to monitor. The bundled JSON datasets power the action-reputation checks; without them those checks report a coverage gap. `--verify-shas` additionally needs its sibling module `pipewatch_verify.py` in the same directory. Install `pyyaml` manually:
 
 ```
 pip install pyyaml
@@ -114,6 +115,14 @@ Checks: `pull_request_target` misuse, script injection, missing or overpermissio
 ### `pin-audit`
 
 Flags `uses:` references not pinned to a full 40- or 64-character commit SHA. With `--verify-shas`, it makes live GitHub API calls to confirm each pinned SHA actually exists in its upstream repository.
+
+The same pass runs the action-reputation checks (`PW-ACT-*`), all offline by default:
+
+- **Typosquatting/lookalikes** -- `owner/repo` is compared against a curated list of popular actions with a bounded edit distance, so `actons/checkout`, `action/checkout` or `actions/checkoutt` are reported against their intended target.
+- **Known-vulnerable versions** -- a bundled advisory dataset keyed by action and vulnerable version range (plus compromised tags/SHAs). `v45` is treated as the whole 45.x series, so a partial ref that intersects a vulnerable range is flagged; a SHA pin is only matched when it is a listed malicious commit, because its version cannot be resolved offline.
+- **Archived actions** -- a bundled archived-repository list. With `--token`, a bounded GitHub API lookup (`GET /repos/{owner}/{repo}`) also checks the live `archived` flag; API errors become report warnings, never a crash.
+
+A ref already reported by a `PW-ACT-*` finding is not repeated as a generic `PW-PIN-*` mutable-pin finding -- the pin state is folded into the ACT finding's evidence. Dataset freshness is checked against each file's `checked` date; stale data produces a `warnings` entry in the report (and a coverage-gap finding if a dataset is missing or unusable).
 
 ```
 pipewatch pin-audit [--repo PATH] [--verify-shas] [--token TOKEN] [--verbose] [--json]
@@ -185,6 +194,8 @@ pipewatch init-runner [--snapshot-path PATH]
 | `PW-CHAIN-NNN` | Unsafe workflow_run chain | HIGH |
 | `PW-PIN-NNN` | Unpinned action reference | MEDIUM |
 | `PW-SHA-NNN` | Pinned SHA not found in upstream repo | HIGH |
+| `PW-ACT-NNN` | Action reputation: lookalike name / known-vulnerable version / archived | HIGH / MEDIUM |
+| `PW-DATA-NNN` | Bundled action dataset unavailable -- checks did not run (`non_scored` coverage gap) | INFO |
 | `PW-RUNNER-NNN` | Self-hosted runner | INFO |
 | `PW-ART-NNN` | Checkout credentials exposed to artifact upload / cache save | HIGH |
 | `PW-ENV-NNN` | Runner environment drift | MEDIUM / LOW |
@@ -200,7 +211,7 @@ All commands accept `--json`:
 {
   "schema_version": "1.0",
   "tool": "pipewatch",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "timestamp": "2025-01-01T00:00:00+00:00",
   "repo": "/path/to/repo",
   "baseline_commit": "abc123...",
@@ -292,6 +303,8 @@ Use `init-runner` to add runner environment monitoring alongside the audit step.
 **Volatile variable exclusion** -- `snapshot` strips run-specific GitHub variables so that `env-diff` does not generate noise on every comparison. Only structurally stable variables that could indicate environment manipulation are tracked. Non-structural values are salted fingerprints (salt from `PIPEWATCH_HMAC_KEY` or persisted in the snapshot), so a rotated secret still shows up as drift, and the file is 0600 -- secrets are not written in clear text to the snapshot file or the Actions cache.
 
 **Fail-loud SHA verification** -- `--verify-shas` raises a hard error when GitHub's API cannot be reached, instead of reporting a clean scan. A network outage must never look like "all pins valid".
+
+**Offline-first action intelligence** -- typosquat, advisory and archived checks read bundled JSON datasets (`pipewatch_data/`) by default, so the registered `gossamer audit` path stays fully offline. Each dataset carries its own `checked` date and max age; stale data is a warning, never a silent clean result, and an unusable dataset is a non-scored coverage gap. The only network use is the optional `--token` archived lookup, which is bounded (25 repositories), deduplicated, and turns every API failure into a warning rather than a crash. See `DECISIONS.md` (PW-I2) for provenance and the update procedure.
 
 **Stdlib-first** -- `pyyaml` is the only dependency. The tool audits supply-chain risk and its own footprint is minimal by design.
 

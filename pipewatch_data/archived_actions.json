@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "checked": "2026-12-22",
+  "max_age_days": 180,
+  "source": "GitHub API /repos/{owner}/{repo} archived flag, verified 2026-12-22 (offline copy so the default audit stays network-free).",
+  "update": "Re-verify with the GitHub API (or run pipewatch pin-audit --token ...) and prune entries that are no longer archived. Add entry: {action, note}.",
+  "actions": [
+    {
+      "action": "actions/create-release",
+      "note": "Archived by GitHub; use softprops/action-gh-release or `gh release create`."
+    },
+    {
+      "action": "actions/upload-release-asset",
+      "note": "Archived by GitHub; use `gh release upload`."
+    },
+    {
+      "action": "actions-rs/toolchain",
+      "note": "Archived; use dtolnay/rust-toolchain."
+    },
+    {
+      "action": "actions-rs/cargo",
+      "note": "Archived; run cargo directly or use a maintained action."
+    },
+    {
+      "action": "actions/setup-haskell",
+      "note": "Archived; use haskell/actions/setup."
+    },
+    {
+      "action": "actions/setup-elixir",
+      "note": "Archived; use erlef/setup-beam."
+    }
+  ]
+}

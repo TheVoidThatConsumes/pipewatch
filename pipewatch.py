@@ -36,7 +36,7 @@ from typing import Optional
 import yaml
 from yaml.events import AliasEvent
 
-__version__ = "0.8.1"
+__version__ = "0.9.0"
 
 _BASELINE_FILE = ".pipewatch_baseline"
 _SNAPSHOT_FILE = ".pipewatch_env_snapshot.json"
@@ -1648,8 +1648,16 @@ def _is_oci_digest_pinned(ref: str) -> bool:
     return digest.lower().startswith("sha256:") and bool(_SHA_RE.match(digest[7:]))
 
 
-def audit_pinning(repo: Path) -> list[PinningFinding]:
-    findings = []
+def _iter_uses_refs(repo: Path):
+    """Yield (path, job, step index, step name, uses ref) for every step.
+
+    One shared walk so the pin audit and the action-intelligence checks see
+    exactly the same steps, with the same safe read and bounded YAML parse.
+    Job-level reusable-workflow `uses:` refs are included too, with step
+    index -1 (there is no step): they are GitHub-hosted action refs and are
+    just as pin-relevant as step refs. Refs are stripped here so every
+    consumer keys on the same text.
+    """
     for fpath in find_pipeline_files(repo):
         if fpath.suffix not in (".yml", ".yaml"):
             continue
@@ -1666,32 +1674,615 @@ def audit_pinning(repo: Path) -> list[PinningFinding]:
             for idx, step in _iter_steps(job_def):
                 if "uses" not in step:
                     continue
-                ref = _as_str(step.get("uses"))
-                if not ref or ref.startswith("./"):
+                ref = _as_str(step.get("uses")).strip()
+                if not ref:
                     continue
-                if ref.startswith("docker://"):
-                    # OCI image reference: a digest is the immutable pin; a
-                    # tag is mutable. Never suggest a GitHub-style SHA here.
-                    if _is_oci_digest_pinned(ref):
-                        continue
-                    image = ref[len("docker://"):].split("@")[0]
-                    findings.append(PinningFinding(
-                        rel, job, idx, _as_str(step.get("name")) or None, ref,
-                        f"uses: docker://{image}@sha256:<digest>  # pin the OCI image digest",
-                    ))
-                    continue
-                if "@" in ref and _is_sha_pinned(ref):
-                    continue
-                action = ref.split("@")[0] if "@" in ref else ref
-                if not _GITHUB_ACTION_RE.match(action):
-                    continue  # not a GitHub-hosted action ref
-                tag = ref.split("@")[1] if "@" in ref else "unversioned"
-                findings.append(PinningFinding(
-                    rel, job, idx, _as_str(step.get("name")) or None, ref,
-                    f"uses: {action}@<sha>  # {tag}\n"
-                    f"  https://github.com/{action}/commits",
-                ))
+                yield rel, job, idx, (_as_str(step.get("name")) or None), ref
+            job_ref = _as_str(job_def.get("uses")).strip()
+            if job_ref:
+                yield rel, job, -1, "reusable workflow", job_ref
+
+
+def audit_pinning(repo: Path) -> list[PinningFinding]:
+    findings = []
+    for rel, job, idx, step_name, ref in _iter_uses_refs(repo):
+        if ref.startswith("./"):
+            continue
+        if ref.startswith("docker://"):
+            # OCI image reference: a digest is the immutable pin; a
+            # tag is mutable. Never suggest a GitHub-style SHA here.
+            if _is_oci_digest_pinned(ref):
+                continue
+            image = ref[len("docker://"):].split("@")[0]
+            findings.append(PinningFinding(
+                rel, job, idx, step_name, ref,
+                f"uses: docker://{image}@sha256:<digest>  # pin the OCI image digest",
+            ))
+            continue
+        if "@" in ref and _is_sha_pinned(ref):
+            continue
+        action = ref.split("@")[0] if "@" in ref else ref
+        if not _GITHUB_ACTION_RE.match(action):
+            continue  # not a GitHub-hosted action ref
+        tag = ref.split("@")[1] if "@" in ref else "unversioned"
+        findings.append(PinningFinding(
+            rel, job, idx, step_name, ref,
+            f"uses: {action}@<sha>  # {tag}\n"
+            f"  https://github.com/{action}/commits",
+        ))
     return findings
+
+
+# ── action intelligence: typosquat / known-vulnerable / archived ─────────────
+
+# Bundled JSON datasets live beside the module in pipewatch_data/ (shipped as
+# package data). They are advisory inputs, not pipeline content: each is
+# size-capped, shape-validated and entry-capped before use. A stale dataset is
+# only a warning; a missing/unreadable one is a coverage gap (the checks could
+# not run), never a silent clean result.
+_DATA_DIR = Path(__file__).resolve().parent / "pipewatch_data"
+_POPULAR_ACTIONS_FILE = "popular_actions.json"
+_ACTION_ADVISORIES_FILE = "action_advisories.json"
+_ARCHIVED_ACTIONS_FILE = "archived_actions.json"
+_MAX_DATASET_BYTES = 262_144          # 256 KiB per bundled dataset
+_MAX_DATASET_ENTRIES = 500            # entries considered per dataset
+_MAX_DATASET_LIST = 100              # per-entry list (compromised refs/SHAs)
+_MAX_ACTION_NAME_CHARS = 120         # longer uses: names are not typosquats
+_MAX_ADVISORY_RANGE_CHARS = 40       # a version bound is tiny
+_DEFAULT_DATASET_MAX_AGE_DAYS = 90
+_KIND_ORDER = {"vulnerable": 0, "typosquat": 1, "archived": 2, "archived-api": 3}
+# Dataset keys are repositories, never subdirectory actions: matching strips
+# the subdir from a uses ref, so a subdir key could never match.
+_ACTION_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def _today():
+    """Current UTC date. Separate function so tests can pin 'today'."""
+    return datetime.now(timezone.utc).date()
+
+
+def _dataset_json(filename: str) -> tuple[Optional[dict], Optional[str]]:
+    """Read one bundled dataset with a hard size cap and shape validation."""
+    path = _DATA_DIR / filename
+    try:
+        st = path.lstat()
+    except OSError:
+        return None, (f"action dataset '{filename}' is missing; the action "
+                      "reputation checks did not run")
+    if not stat.S_ISREG(st.st_mode):
+        return None, (f"action dataset '{filename}' is not a regular file; "
+                      "the action reputation checks did not run")
+    if st.st_size > _MAX_DATASET_BYTES:
+        return None, (f"action dataset '{filename}' is larger than "
+                      f"{_MAX_DATASET_BYTES} bytes; refusing to load it")
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        return None, f"action dataset '{filename}' could not be read: {e}"
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, RecursionError, ValueError):
+        return None, f"action dataset '{filename}' is not valid JSON"
+    if not isinstance(data, dict):
+        return None, f"action dataset '{filename}' is not a JSON object"
+    return data, None
+
+
+def _dataset_meta(data: dict, label: str) -> list[str]:
+    """Freshness warnings for one dataset (`checked` + `max_age_days`)."""
+    warnings: list[str] = []
+    checked_raw = data.get("checked")
+    checked = None
+    if isinstance(checked_raw, str):
+        try:
+            checked = datetime.strptime(checked_raw, "%Y-%m-%d").date()
+        except ValueError:
+            checked = None
+    if checked is None:
+        warnings.append(f"{label} has no valid 'checked' date (YYYY-MM-DD); "
+                        "its freshness cannot be assessed")
+    max_age = data.get("max_age_days", _DEFAULT_DATASET_MAX_AGE_DAYS)
+    if (not isinstance(max_age, int) or isinstance(max_age, bool)
+            or not 1 <= max_age <= 3650):
+        warnings.append(f"{label} has an invalid 'max_age_days'; using "
+                        f"{_DEFAULT_DATASET_MAX_AGE_DAYS}")
+        max_age = _DEFAULT_DATASET_MAX_AGE_DAYS
+    if checked is not None:
+        age = (_today() - checked).days
+        if age < 0:
+            warnings.append(
+                f"{label} has a future 'checked' date ({checked.isoformat()}); "
+                "its freshness cannot be trusted until that is corrected")
+        elif age > max_age:
+            warnings.append(
+                f"{label} is stale: checked {checked.isoformat()}, {age} days "
+                f"old (max {max_age}). Refresh the bundled dataset from its "
+                "documented sources and update 'checked'.")
+    return warnings
+
+
+def _load_popular_actions() -> tuple[list[str], list[str]]:
+    data, err = _dataset_json(_POPULAR_ACTIONS_FILE)
+    if err:
+        return [], [err]
+    warnings = _dataset_meta(data, "popular-actions dataset")
+    actions: list[str] = []
+    for item in _as_list(data.get("actions"))[:_MAX_DATASET_ENTRIES]:
+        if not isinstance(item, str):
+            continue
+        name = item.strip()
+        if 0 < len(name) <= _MAX_ACTION_NAME_CHARS and _GITHUB_ACTION_RE.match(name):
+            actions.append(name)
+    if not actions:
+        warnings.append("popular-actions dataset has no usable entries")
+    return actions, warnings
+
+
+def _load_action_advisories() -> tuple[list[dict], list[str]]:
+    data, err = _dataset_json(_ACTION_ADVISORIES_FILE)
+    if err:
+        return [], [err]
+    warnings = _dataset_meta(data, "action-advisory dataset")
+    advisories: list[dict] = []
+    for item in _as_list(data.get("advisories"))[:_MAX_DATASET_ENTRIES]:
+        if not isinstance(item, dict):
+            continue
+        action = _as_str(item.get("action")).strip()
+        advisory_id = _as_str(item.get("id")).strip()
+        if not action or not advisory_id or not _ACTION_REPO_RE.match(action):
+            warnings.append("action-advisory dataset entry skipped "
+                            "(missing/invalid action or id)")
+            continue
+        advisories.append(item)
+    if not advisories:
+        warnings.append("action-advisory dataset has no usable entries")
+    return advisories, warnings
+
+
+def _load_archived_actions() -> tuple[dict[str, dict], list[str]]:
+    data, err = _dataset_json(_ARCHIVED_ACTIONS_FILE)
+    if err:
+        return {}, [err]
+    warnings = _dataset_meta(data, "archived-actions dataset")
+    archived: dict[str, dict] = {}
+    for item in _as_list(data.get("actions"))[:_MAX_DATASET_ENTRIES]:
+        if not isinstance(item, dict):
+            warnings.append("archived-actions dataset entry skipped (not an object)")
+            continue
+        action = _as_str(item.get("action")).strip()
+        if not action or not _ACTION_REPO_RE.match(action):
+            warnings.append("archived-actions dataset entry skipped "
+                            "(invalid action, expected owner/repo)")
+            continue
+        key = "/".join(action.lower().split("/")[:2])
+        archived.setdefault(key, item)
+    if not archived:
+        warnings.append("archived-actions dataset has no usable entries")
+    return archived, warnings
+
+
+@dataclass(frozen=True)
+class ActionRef:
+    """One `uses:` occurrence: where it is and the full ref text."""
+    path: str
+    job: str
+    step_index: int
+    step_name: Optional[str]
+    uses_ref: str
+    action: str  # owner/repo[/subdir], as written
+
+
+def _action_repo(action: str) -> str:
+    parts = action.split("/")
+    return "/".join(parts[:2]) if len(parts) >= 2 else action
+
+
+def collect_action_refs(repo: Path) -> list[ActionRef]:
+    """Every non-local, GitHub-hosted `uses:` ref, pinned or not."""
+    out: list[ActionRef] = []
+    for rel, job, idx, step_name, raw in _iter_uses_refs(repo):
+        ref = raw.strip()
+        if not ref or ref.startswith("./") or ref.startswith("docker://"):
+            continue
+        action = ref.split("@", 1)[0]
+        if not _GITHUB_ACTION_RE.match(action):
+            continue  # not a GitHub-hosted action ref
+        out.append(ActionRef(rel, job, idx, step_name, ref, action))
+    return out
+
+
+@dataclass(frozen=True)
+class _VersionRange:
+    """A ref as a version interval: [low, high), or one exact version."""
+    low: tuple[int, int, int]
+    high: tuple[int, int, int]
+    exact: bool
+
+
+def _parse_version_range(text: str) -> Optional[_VersionRange]:
+    """Parse v1 / v1.2 / v1.2.3 into a version interval.
+
+    A partial ref (v45) can resolve to any release in its series, so it is
+    represented as the whole series interval: [45.0.0, 46.0.0). An exact ref
+    is a single point.
+    """
+    if not isinstance(text, str):
+        return None
+    t = text.strip()
+    if not t or len(t) > _MAX_ADVISORY_RANGE_CHARS:
+        return None
+    if t[:1] in ("v", "V"):
+        t = t[1:]
+    m = re.fullmatch(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?", t)
+    if not m:
+        return None
+    major: int = int(m.group(1))
+    minor: int = int(m.group(2)) if m.group(2) is not None else 0
+    patch: int = int(m.group(3)) if m.group(3) is not None else 0
+    low = (major, minor, patch)
+    if m.group(3) is not None:
+        return _VersionRange(low, low, True)
+    high = (major + 1, 0, 0) if m.group(2) is None else (major, minor + 1, 0)
+    return _VersionRange(low, high, False)
+
+
+def _version_range_hits(candidate: _VersionRange,
+                        introduced: Optional[tuple[int, int, int]],
+                        fixed: Optional[tuple[int, int, int]]) -> bool:
+    """Whether a ref's version interval intersects [introduced, fixed)."""
+    if candidate.exact:
+        return ((introduced is None or candidate.low >= introduced)
+                and (fixed is None or candidate.low < fixed))
+    return ((fixed is None or candidate.low < fixed)
+            and (introduced is None or candidate.high > introduced))
+
+
+def _ref_version_part(uses_ref: str) -> str:
+    return uses_ref.rpartition("@")[2].strip() if "@" in uses_ref else ""
+
+
+def _advisory_match(ref: ActionRef, advisory: dict) -> Optional[str]:
+    """Why this ref matches the advisory, or None.
+
+    Matching is by repository (subdir actions share it), then by ref:
+    an exact listed compromised tag, a listed malicious commit SHA, or a
+    semver-ish ref whose version interval intersects the vulnerable range.
+    Branch refs and unversioned refs cannot be resolved offline and are
+    skipped rather than guessed.
+    """
+    target = _as_str(advisory.get("action")).strip().lower()
+    if not target or _action_repo(ref.action).lower() != target:
+        return None
+    version = _ref_version_part(ref.uses_ref)
+    if not version or len(version) > _MAX_ACTION_NAME_CHARS:
+        return None
+    tags = [v for v in _as_list(advisory.get("vulnerable_refs"))[:_MAX_DATASET_LIST]
+            if isinstance(v, str)]
+    if any(version.lower() == v.strip().lower() for v in tags if v.strip()):
+        return f"ref '{version}' is a listed compromised tag"
+    shas = [v for v in _as_list(advisory.get("compromised_shas"))[:_MAX_DATASET_LIST]
+            if isinstance(v, str)]
+    if any(version.lower() == v.strip().lower() for v in shas if v.strip()):
+        return f"pinned to listed malicious commit {version[:12]}…"
+    candidate = _parse_version_range(version)
+    if candidate is None:
+        return None
+    introduced = _parse_version_range(_as_str(advisory.get("introduced")))
+    fixed = _parse_version_range(_as_str(advisory.get("fixed")))
+    if introduced is None and fixed is None:
+        return None  # tag/SHA-only advisory: no version range to match
+    if _version_range_hits(candidate,
+                           introduced.low if introduced else None,
+                           fixed.low if fixed else None):
+        span = f">= {advisory.get('introduced') or '0'}"
+        if advisory.get("fixed"):
+            span += f", < {advisory['fixed']}"
+        return f"ref '{version}' is within the vulnerable range ({span})"
+    return None
+
+
+def _normalize_action_name(name: str) -> str:
+    """Lowercase and drop whitespace: case is not identity, separators are.
+
+    Hyphen/underscore/dot are kept because they change the repository name
+    (`actions/check-out` is not `actions/checkout`), so a separator swap
+    stays visible as an edit while `Actions/Checkout` compares equal.
+    """
+    return re.sub(r"\s+", "", name.lower())
+
+
+def _bounded_edit_distance(a: str, b: str, max_distance: int) -> Optional[int]:
+    """Levenshtein distance, or None when it exceeds max_distance.
+
+    Banded two-row DP: any path outside the |i-j| <= max_distance band costs
+    more than max_distance, so work is O(len(a) * max_distance) with
+    O(len(b)) memory -- a hostile multi-KB name cannot make this quadratic.
+    """
+    if a == b:
+        return 0
+    if abs(len(a) - len(b)) > max_distance:
+        return None
+    if len(a) > len(b):
+        a, b = b, a
+    previous = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        current = [i]
+        best = i
+        lo = max(1, i - max_distance)
+        hi = min(len(b), i + max_distance)
+        for j in range(1, len(b) + 1):
+            if j < lo or j > hi:
+                current.append(max_distance + 1)
+                continue
+            cost = 0 if ca == b[j - 1] else 1
+            value = min(previous[j] + 1, current[j - 1] + 1,
+                        previous[j - 1] + cost)
+            current.append(value)
+            best = min(best, value)
+        if best > max_distance:
+            return None
+        previous = current
+    return previous[-1] if previous[-1] <= max_distance else None
+
+
+def _typosquat_match(normalized: str,
+                     popular: list[tuple[str, str]]) -> Optional[tuple[str, int]]:
+    """(intended popular action, edit distance) for a lookalike, else None.
+
+    An exact popular name is never a typosquat (even if it is also close to a
+    different popular action). Threshold is 1 edit for short names and 2 for
+    names of at least 10 normalized characters.
+    """
+    if not normalized or len(normalized) > _MAX_ACTION_NAME_CHARS:
+        return None
+    best: Optional[tuple[str, int]] = None
+    for target, target_norm in popular:
+        if normalized == target_norm:
+            return None
+        max_distance = 2 if min(len(normalized), len(target_norm)) >= 10 else 1
+        distance = _bounded_edit_distance(normalized, target_norm, max_distance)
+        if distance is not None and distance > 0:
+            if best is None or distance < best[1]:
+                best = (target, distance)
+    return best
+
+
+@dataclass
+class _IntelHit:
+    """One grouped finding: same rule + same subject across steps."""
+    kind: str
+    subject: str
+    severity: str
+    category: str
+    refs: list[ActionRef] = field(default_factory=list)
+    details: list[str] = field(default_factory=list)
+    evidence: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ActionIntel:
+    findings: list[dict] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    flagged_refs: set[str] = field(default_factory=set)
+    flagged_paths: set[str] = field(default_factory=set)
+    archived_repos: set[str] = field(default_factory=set)
+
+
+def _ref_pin_note(refs: list[ActionRef]) -> str:
+    if not refs:
+        return ""
+    pinned = sum(1 for r in refs if _is_sha_pinned(r.uses_ref))
+    total = len(refs)
+    if pinned == total:
+        return "SHA-pinned"
+    if pinned == 0:
+        return ("unpinned/mutable (the mutable-pin finding is folded "
+                "into this one)")
+    return f"{total - pinned}/{total} unpinned"
+
+
+def _uses_location(path: str, job: str, step_index: int) -> str:
+    """Stable location text for a step ref or a job-level reusable workflow."""
+    if step_index < 0:
+        return f"{path}::{job}::reusable-workflow"
+    return f"{path}::{job}::step[{step_index}]"
+
+
+def _render_intel_hits(hits: list[_IntelHit]) -> list[dict]:
+    out = []
+    for i, h in enumerate(hits, 1):
+        first = h.refs[0] if h.refs else None
+        location = (_uses_location(first.path, first.job, first.step_index)
+                    if first else h.subject)
+        files = sorted({r.path for r in h.refs})
+        detail = " ".join(dict.fromkeys(h.details))
+        if len(h.refs) > 1:
+            detail += (f" Found in {len(h.refs)} step(s) across "
+                       f"{len(files)} file(s).")
+        evidence = "; ".join(dict.fromkeys(h.evidence))
+        if len(files) > 1:
+            shown = ", ".join(files[:5])
+            if len(files) > 5:
+                shown += f" … and {len(files) - 5} more"
+            evidence += f"  files={shown}"
+        pin_note = _ref_pin_note(h.refs)
+        if pin_note:
+            evidence += f"  pin={pin_note}"
+        title = {
+            "vulnerable": f"Known-vulnerable action: {h.subject}",
+            "typosquat": f"Lookalike action name: {h.subject}",
+            "archived": f"Archived action: {h.subject}",
+            "archived-api": f"Archived action (GitHub API): {h.subject}",
+        }.get(h.kind, h.subject)
+        out.append(_finding(f"PW-ACT-{i:03d}", h.severity, h.category,
+                            title, detail, location, evidence))
+    return out
+
+
+def _archived_api_hits(refs: list[ActionRef], token: str,
+                       already_archived: set[str]) -> tuple[list[_IntelHit], list[str]]:
+    """Optional, token-gated GitHub API archived-flag check.
+
+    The network module is imported lazily here, exactly like --verify-shas, so
+    pipewatch.py keeps zero network-capable imports on the default path. A
+    checkout without pipewatch_verify.py degrades to a warning. API errors are
+    returned as warnings, never raised: this check is additive. Repository
+    grouping is case-insensitive (action owners/repos are).
+    """
+    try:
+        from pipewatch_verify import fetch_archived_flags
+    except ImportError:
+        return [], ["archived check skipped: pipewatch_verify.py is not available"]
+    by_repo: dict[str, tuple[str, list[ActionRef]]] = {}
+    for ref in refs:
+        name = _action_repo(ref.action)
+        key = name.lower()
+        if key not in by_repo:
+            by_repo[key] = (name, [])
+        by_repo[key][1].append(ref)
+    candidates = [by_repo[key][0] for key in sorted(by_repo)
+                  if key not in already_archived]
+    flags, warnings = fetch_archived_flags(candidates, token, __version__)
+    hits: list[_IntelHit] = []
+    for repo_name, archived in sorted(flags.items(), key=lambda kv: kv[0].lower()):
+        key = repo_name.lower()
+        if not archived or key in already_archived:
+            continue
+        display, repo_refs = by_repo.get(key, (repo_name, []))
+        h = _IntelHit("archived-api", display, "MEDIUM", "dependency-stale",
+                      refs=list(repo_refs))
+        h.details.append(
+            f"'{display}' is archived according to the GitHub API "
+            "(unmaintained, no security fixes). Migrate to a maintained action.")
+        h.evidence.append(
+            f"archived-repo={display}  source=GitHub API /repos/{display}")
+        hits.append(h)
+    return hits, warnings
+
+
+def audit_action_intel(repo: Path, token: Optional[str] = None) -> ActionIntel:
+    """Typosquat, known-vulnerable and archived checks over every `uses:` ref.
+
+    Offline by default. With a token, an optional bounded GitHub API lookup
+    adds the live `archived` flag for repositories the offline list does not
+    already cover. Findings are grouped per (rule, ref) so one ref never
+    produces the same finding twice; refs flagged here are also removed from
+    the generic mutable-pin audit by the caller (the pin state is folded into
+    the evidence).
+
+    An unusable bundled dataset is a non-scored coverage-gap finding (the
+    check could not run), never a silent clean result.
+    """
+    result = ActionIntel()
+    refs = collect_action_refs(repo)
+    popular, warns = _load_popular_actions()
+    result.warnings.extend(warns)
+    advisories, warns = _load_action_advisories()
+    result.warnings.extend(warns)
+    archived, warns = _load_archived_actions()
+    result.warnings.extend(warns)
+
+    gaps: list[dict] = []
+    for label, usable, filename in (
+        ("popular-actions", bool(popular), _POPULAR_ACTIONS_FILE),
+        ("action-advisory", bool(advisories), _ACTION_ADVISORIES_FILE),
+        ("archived-actions", bool(archived), _ARCHIVED_ACTIONS_FILE),
+    ):
+        if usable:
+            continue
+        gap = _finding(
+            f"PW-DATA-{len(gaps)+1:03d}", "INFO", "coverage-gap",
+            f"Action dataset unavailable: {label}",
+            f"The bundled '{filename}' dataset could not be used, so the "
+            "action reputation checks did not run for this repository. "
+            "Treat this as reduced visibility, not a clean result. Reinstall "
+            "pipewatch (the data ships with the package) or restore the file.",
+            filename,
+            "dataset unavailable",
+        )
+        gap["non_scored"] = True
+        gaps.append(gap)
+
+    popular_norm = [(name, norm) for name, norm in
+                    ((n, _normalize_action_name(n)) for n in popular) if norm]
+
+    hits: dict[tuple[str, str], _IntelHit] = {}
+
+    def hit(kind: str, subject: str, severity: str, category: str,
+            ref: Optional[ActionRef] = None) -> _IntelHit:
+        key = (kind, subject.lower())
+        h = hits.get(key)
+        if h is None:
+            h = _IntelHit(kind, subject, severity, category)
+            hits[key] = h
+        elif _SEV_ORDER.get(severity, 9) < _SEV_ORDER.get(h.severity, 9):
+            h.severity = severity
+        if ref is not None and ref not in h.refs:
+            h.refs.append(ref)
+        return h
+
+    for ref in refs:
+        action_repo = _action_repo(ref.action)
+        normalized = _normalize_action_name(action_repo)
+        typo = _typosquat_match(normalized, popular_norm)
+        if typo:
+            target, distance = typo
+            h = hit("typosquat", ref.uses_ref, "HIGH", "slopsquatting", ref)
+            h.details.append(
+                f"'{action_repo}' is {distance} edit(s) away from the popular "
+                f"action '{target}' -- this looks like a typo or an "
+                "impersonation. The intended target is "
+                f"'{target}'; verify the owner before using it.")
+            h.evidence.append(
+                f"intended={target}  distance={distance}  "
+                f"normalized={normalized[:80]}")
+        for advisory in advisories:
+            reason = _advisory_match(ref, advisory)
+            if reason is None:
+                continue
+            advisory_id = _as_str(advisory.get("id"))[:60]
+            severity = _as_str(advisory.get("severity")).upper()
+            if severity not in _SEV_ORDER:
+                severity = "HIGH"
+            h = hit("vulnerable", ref.uses_ref, severity,
+                    "known-vulnerability", ref)
+            summary = _as_str(advisory.get("summary"))[:300]
+            source = _as_str(advisory.get("source"))[:200]
+            h.details.append(
+                f"{advisory_id}: {summary} ({reason}). Upgrade past the "
+                "fixed version or pin a known-good commit.")
+            h.evidence.append(
+                f"advisory={advisory_id}  {reason}"
+                + (f"  source={source}" if source else ""))
+        entry = archived.get(action_repo.lower())
+        if entry is not None:
+            h = hit("archived", ref.uses_ref, "MEDIUM", "dependency-stale", ref)
+            note = _as_str(entry.get("note"))[:300]
+            h.details.append(
+                f"'{action_repo}' is archived: it is unmaintained and will "
+                f"not receive security fixes. {note}".strip())
+            h.evidence.append(f"archived-repo={action_repo}  offline-list")
+            result.archived_repos.add(action_repo.lower())
+
+    if token:
+        api_hits, api_warnings = _archived_api_hits(refs, token,
+                                                    result.archived_repos)
+        result.warnings.extend(api_warnings)
+        for h in api_hits:
+            key = (h.kind, h.subject.lower())
+            if key in hits:
+                hits[key].refs.extend(r for r in h.refs
+                                      if r not in hits[key].refs)
+            else:
+                hits[key] = h
+
+    ordered = sorted(hits.values(),
+                     key=lambda h: (_KIND_ORDER.get(h.kind, 9),
+                                    h.subject.lower()))
+    result.findings = gaps + _render_intel_hits(ordered)
+    result.flagged_refs = {r.uses_ref for h in ordered for r in h.refs}
+    result.flagged_paths = {r.path for h in ordered for r in h.refs}
+    return result
 
 
 # ── runner environment ────────────────────────────────────────────────────────
@@ -2245,7 +2836,8 @@ def _findings_from_env(diff: EnvDiff) -> list[dict]:
     return out
 
 
-def build_report(findings: list[dict], repo: "str | Path", baseline: Optional[str]) -> dict:
+def build_report(findings: list[dict], repo: "str | Path", baseline: Optional[str],
+                 warnings: Optional[list[str]] = None) -> dict:
     counts = {s: 0 for s in _SEV_ORDER}
     for f in findings:
         counts[f["severity"]] = counts.get(f["severity"], 0) + 1
@@ -2263,6 +2855,8 @@ def build_report(findings: list[dict], repo: "str | Path", baseline: Optional[st
     # static, and the coverage-gap path all have no baseline.)
     if baseline:
         report["baseline_commit"] = baseline
+    if warnings:
+        report["warnings"] = list(warnings)
     return report
 
 
@@ -2396,8 +2990,12 @@ def _run_verify_shas(repo: Path, token: Optional[str]) -> list[dict]:
     zero network-capable imports — this keeps it that way at both the
     static-grep and the "only imported when opted into" level). Fails
     loudly on VerifyNetworkError rather than letting a network problem
-    masquerade as a clean scan."""
-    from pipewatch_verify import verify_pinned_shas, VerifyNetworkError
+    masquerade as a clean scan. A checkout without pipewatch_verify.py is a
+    clean tool error (exit 2), never a traceback."""
+    try:
+        from pipewatch_verify import verify_pinned_shas, VerifyNetworkError
+    except ImportError:
+        _die("--verify-shas requires pipewatch_verify.py next to pipewatch.py")
     try:
         return verify_pinned_shas(
             repo, find_pipeline_files, _is_sha_pinned, _finding,
@@ -2408,14 +3006,36 @@ def _run_verify_shas(repo: Path, token: Optional[str]) -> list[dict]:
         _die(f"--verify-shas could not reach GitHub's API: {e}")
 
 
+def _audit_uses(repo: Path, *, token: Optional[str], verify_shas: bool = False,
+                verify_token: Optional[str] = None) -> tuple[list[dict], list[str]]:
+    """Pin audit + action intelligence, deduplicated.
+
+    A ref that produced an action-intelligence finding (PW-ACT-*) does not
+    also produce the generic mutable-pin finding (PW-PIN-*): the ACT finding
+    carries the pin state in its evidence, so the same ref is reported once.
+    Returns (findings, warnings).
+    """
+    pinning = audit_pinning(repo)
+    intel = audit_action_intel(repo, token=token)
+    pinning = [p for p in pinning if p.uses_ref not in intel.flagged_refs]
+    findings = intel.findings + _findings_from_pinning(pinning)
+    if verify_shas:
+        findings += _run_verify_shas(repo, verify_token)
+    return findings, intel.warnings
+
+
 def cmd_pin_audit(args):
     _reset_read_cache()
     repo = _repo(args.repo)
-    findings = _findings_from_pinning(audit_pinning(repo))
-    if args.verify_shas:
-        findings += _run_verify_shas(repo, args.token or os.environ.get("GITHUB_TOKEN"))
+    findings, warnings = _audit_uses(
+        repo,
+        token=getattr(args, "token", None),
+        verify_shas=args.verify_shas,
+        verify_token=(getattr(args, "token", None)
+                      or os.environ.get("GITHUB_TOKEN")),
+    )
     findings += _findings_from_refused_files(repo)
-    _emit(build_report(findings, repo, None), args.json, args.verbose)
+    _emit(build_report(findings, repo, None, warnings), args.json, args.verbose)
     _exit_for_findings(findings, args.fail_on)
 
 
@@ -2461,15 +3081,19 @@ def cmd_audit(args):
     diffs = diff_pipeline_files(repo, commit)
     steps = diff_fingerprints(repo, commit)
     pinning = audit_pinning(repo)
+    intel = audit_action_intel(repo, token=getattr(args, "token", None))
     static_findings = static_analysis(repo)
 
+    kept_pinning = [p for p in pinning if p.uses_ref not in intel.flagged_refs]
     specific_findings = (
         _findings_from_steps(steps)
-        + _findings_from_pinning(pinning)
+        + intel.findings
+        + _findings_from_pinning(kept_pinning)
         + static_findings
     )
     if args.verify_shas:
-        specific_findings += _run_verify_shas(repo, args.token or os.environ.get("GITHUB_TOKEN"))
+        specific_findings += _run_verify_shas(
+            repo, args.token or os.environ.get("GITHUB_TOKEN"))
 
     # "files already explained" for the pipeline-file-change fallback:
     # built from raw per-detector results, NOT from other findings'
@@ -2485,12 +3109,14 @@ def cmd_audit(args):
     explained = frozenset(
         {c.path for c in steps}
         | {p.path for p in pinning}
+        | intel.flagged_paths
         | {f["location"].split("::", 1)[0] for f in static_findings}
         | {f["location"] for f in refused}
     )
     findings = specific_findings + _findings_from_diffs(diffs, explained) + refused
 
-    _emit(build_report(findings, repo, commit), args.json, args.verbose)
+    _emit(build_report(findings, repo, commit, intel.warnings),
+          args.json, args.verbose)
     _exit_for_findings(findings, args.fail_on)
 
 
@@ -2538,7 +3164,9 @@ def main():
         if sha_verify:
             s.add_argument("--verify-shas", action="store_true",
                            help="Verify pinned SHAs exist via GitHub API.")
-            s.add_argument("--token", metavar="TOKEN", help="GitHub PAT (or set GITHUB_TOKEN).")
+            s.add_argument("--token", metavar="TOKEN",
+                           help="GitHub PAT (or set GITHUB_TOKEN for --verify-shas). "
+                                "A token also enables the archived-action API check.")
 
     def _output_args(s):
         s.add_argument("--verbose", "-v", action="store_true")

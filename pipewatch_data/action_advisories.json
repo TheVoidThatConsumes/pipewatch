@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "checked": "2026-12-22",
+  "max_age_days": 90,
+  "source": "GitHub Advisory Database (GHSA), NVD/CVE records, CISA KEV, and upstream repository security advisories.",
+  "update": "Re-check https://github.com/advisories?query=ecosystem%3Aactions and CISA KEV. Add one entry per advisory (action, id, severity, introduced/fixed or vulnerable_refs/compromised_shas, summary, source) and set 'checked' to the review date.",
+  "advisories": [
+    {
+      "action": "tj-actions/changed-files",
+      "id": "CVE-2025-30066",
+      "aliases": ["GHSA-mrrh-fwg8-r2c3"],
+      "severity": "HIGH",
+      "introduced": "1.0.0",
+      "fixed": "46.0.1",
+      "compromised_shas": ["0e58ed8671d6b60d0890c21b07f8835ace038e67"],
+      "summary": "Tags v1 through v45.0.7 were retargeted to a malicious commit that dumped CI secrets to workflow logs (supply-chain compromise, CISA KEV).",
+      "source": "https://github.com/advisories/GHSA-mrrh-fwg8-r2c3"
+    },
+    {
+      "action": "reviewdog/action-setup",
+      "id": "CVE-2025-30154",
+      "aliases": ["GHSA-qmg3-hpqr-gqvc"],
+      "severity": "HIGH",
+      "vulnerable_refs": ["v1"],
+      "compromised_shas": ["f0d342d24037bb11d26b9bd8496e0808ba32e9ec"],
+      "summary": "The v1 tag was retargeted to a malicious commit that dumped CI secrets to workflow logs; reviewdog actions that call action-setup@v1 are affected regardless of the outer pin.",
+      "source": "https://github.com/advisories/GHSA-qmg3-hpqr-gqvc"
+    },
+    {
+      "action": "dawidd6/action-download-artifact",
+      "id": "GHSA-5xr6-xhww-33m4",
+      "severity": "HIGH",
+      "introduced": "0",
+      "fixed": "6.0.0",
+      "summary": "Before v6 the action searched forks for matching artifacts by default, letting an unprivileged attacker poison artifacts consumed by a privileged workflow.",
+      "source": "https://github.com/advisories/GHSA-5xr6-xhww-33m4"
+    }
+  ]
+}

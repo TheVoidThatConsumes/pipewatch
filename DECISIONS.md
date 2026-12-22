@@ -585,4 +585,147 @@ package that config into the artifact/cache. New static check
 regression tests and a registered-category + envelope-schema test) and
 `pipewatch audit --json .` on this repo.
 
+---
+
+## Addendum 8 (Dec 22 2026) — PW-I2: action reputation (typosquat / known-vulnerable / archived)
+
+Three new checks over every `uses:` ref, emitted under one rule family
+`PW-ACT-*` by the `pin-audit` and `audit` commands. Fully offline by default.
+
+### Categories (taxonomy is controller-owned)
+
+Existing registered slugs are reused; the vendored `categories.json` was
+**not** edited:
+
+- typosquat → `slopsquatting`
+- known-vulnerable version → `known-vulnerability`
+- archived action → `dependency-stale`
+- unusable bundled dataset → `coverage-gap` (non-scored, `PW-DATA-NNN`)
+
+`slopsquatting`, `known-vulnerability` and `dependency-stale` list only
+`vsac` in `used_by`. The upstream change to request from the controller is
+to add `pipewatch` to those three slugs' `used_by` (and, if the controller
+prefers, to broaden `slopsquatting`'s description from "package" to
+"dependency/action name"). Nothing in the code depends on `used_by`.
+
+### Bundled datasets and provenance
+
+`pipewatch_data/` ships as package data (JSON only, so it can be updated
+without code changes). Each file has `checked`, `max_age_days`, `source`
+and `update` fields:
+
+| File | Content | Sources |
+|---|---|---|
+| `popular_actions.json` | curated popular `owner/repo` names for typosquat comparison | GitHub Marketplace + actions used by major OSS projects |
+| `action_advisories.json` | advisory per action: `id`, `severity`, `introduced`/`fixed` and/or `vulnerable_refs`/`compromised_shas`, `summary`, `source` | GitHub Advisory Database (GHSA), NVD/CVE, CISA KEV, upstream advisories |
+| `archived_actions.json` | archived `owner/repo` + migration note | GitHub API `/repos/{owner}/{repo}` `archived` flag, verified 2026-12-22 |
+
+Initial advisory entries: `tj-actions/changed-files` (CVE-2025-30066,
+v1–v45.0.7 compromised, fixed 46.0.1), `reviewdog/action-setup`
+(CVE-2025-30154, the `v1` tag was retargeted; malicious commit
+`f0d342d…`), `dawidd6/action-download-artifact` (GHSA-5xr6-xhww-33m4,
+fixed in v6).
+
+**Update procedure:** re-check the sources above, add/remove entries, and
+set `checked` to the review date. `checked` older than `max_age_days`
+(90 for advisories, 180 for the other two) produces a report `warnings`
+entry; an invalid/missing dataset produces a non-scored `PW-DATA-*`
+coverage-gap finding instead. Data is capped at 256 KiB per file, 500
+entries per dataset, and 100 list items per advisory entry.
+
+### Rule semantics
+
+- **Typosquat:** `owner/repo` is lowercased and whitespace-stripped
+  (separators are preserved: `actions/check-out` is a different repository,
+  while `Actions/Checkout` is the same one) and compared with a banded
+  Levenshtein distance. Threshold: 1 edit for short names, 2 for names of
+  at least 10 characters. An exact popular name is never flagged, even if
+  it is near another popular name; subdirectory actions compare by
+  repository (`actions/cache/save` → `actions/cache`). Severity HIGH; the
+  finding names the intended target.
+- **Known-vulnerable:** match by repository, then ref:
+  - semver-ish `vN`, `vN.M`, `vN.M.P` become intervals (`v45` is all of
+    45.x), flagged when the interval intersects `[introduced, fixed)`.
+    This is deliberately conservative for partial refs: `v46` intersects
+    `[1, 46.0.1)` even though only 46.0.0 is affected.
+  - exact `vulnerable_refs` entries match tag-based compromises (`v1`),
+    and `compromised_shas` matches full malicious commit SHAs.
+  - branch refs (`main`) and SHA pins otherwise cannot be version-resolved
+    offline and are skipped rather than guessed. Severity comes from the
+    advisory entry (HIGH/CRITICAL); the evidence carries the advisory id
+    and source URL.
+- **Scope:** every GitHub-hosted `uses:` ref in workflow files, including
+  job-level reusable-workflow refs (`jobs.<id>.uses`, located as
+  `path::job::reusable-workflow`). Local `./...` refs and `docker://` OCI
+  images are out of scope here (the pin audit still covers OCI tags).
+- **Archived:** offline list hit is MEDIUM (`dependency-stale`). With
+  `--token` only, `fetch_archived_flags()` in `pipewatch_verify.py`
+  queries `GET /repos/{owner}/{repo}` for up to 25 deduplicated
+  repositories (10 s timeout) and reports MEDIUM for archived ones. Owner/
+  repository names are validated (`[A-Za-z0-9_.-]`, never `.`/`..`) and
+  URL-quoted before the request. API errors, 404s, rate limits and the cap
+  overflow become report warnings; the check never crashes the run.
+  Offline-archived repositories are not queried again, and repository
+  grouping is case-insensitive. If `pipewatch_verify.py` is absent, the
+  check degrades to a warning (and `--verify-shas` to a clean exit-2 tool
+  error) instead of a traceback.
+- **Dataset validation:** dataset keys must be exactly `owner/repo` (a
+  subdirectory key could never match, since matching strips the subdir);
+  invalid advisory and archived entries are skipped with a warning.
+  A `checked` date in the future is warned about, like an overdue one.
+- **Dedupe with the pin audit:** if a ref produced any `PW-ACT-*` finding,
+  its generic `PW-PIN-*` mutable-pin finding is suppressed and the pin
+  state is folded into the ACT evidence (`SHA-pinned` /
+  `unpinned/mutable` / mixed). `--verify-shas` `PW-SHA-*` findings are kept
+  because they are a distinct network-verified fact. Within the family,
+  one finding per (rule, ref); multiple advisories for one ref merge into
+  one finding with the highest severity.
+- **Stable fingerprints:** `_STEP_FIELDS` and `hash_step()` are untouched,
+  so baseline step fingerprints do not change. ACT finding IDs are
+  assigned after a deterministic sort (rule, then ref).
+
+### Bounds and isolation
+
+- `pipewatch.py` has no network imports; the archived API call lives in
+  `pipewatch_verify.py` and is lazy-imported only when `--token` is passed
+  (same isolation as `--verify-shas`).
+- Typosquat distance is banded (`O(len × max_distance)`), names over 120
+  chars are skipped, version strings are capped at 40 chars, dataset files
+  at 256 KiB and entries at fixed caps; JSON parse failures (including
+  `RecursionError`) become warnings.
+- The `--token` archived lookup is gated on the explicit flag only (not
+  `GITHUB_TOKEN`), so an ambient token cannot silently cause network
+  access; `--verify-shas` keeps its existing flag-or-env behavior.
+
+### Residual risks
+
+- Data is a point-in-time snapshot: staleness only warns, it does not fail
+  the run.
+- SHA-pinned vulnerable versions cannot be resolved offline; only exact
+  malicious SHAs listed in the dataset match (e.g. tj-actions
+  `0e58ed8671d6b60d0890c21b07f8835ace038e67`).
+- Partial refs over-approximate: `v46` intersects the tj-actions range
+  although only 46.0.0 was affected.
+- Homoglyph owners/repos (non-ASCII lookalikes) are not normalized and are
+  silently ignored by the typosquat check; only ASCII edit distance is
+  measured.
+- The typosquat heuristic can false-positive on legitimately similar names
+  and false-negative on squats beyond the edit threshold.
+- Dedupe intentionally hides `PW-PIN-*` for ACT-flagged refs; consumers
+  filtering only `mutable-pin` will not see them (the evidence records the
+  pin state).
+- Dataset files are trusted local inputs (no signature), the same trust
+  boundary as the code itself.
+
+### Verified
+
+`python3 -m pytest -q` (full suite: typosquat positive/negative,
+vulnerable hit/miss incl. partial refs and compromised SHA, archived
+offline hit, stale-dataset warning, missing-dataset coverage gap,
+bounded hostile name, `--token` path mocked, no-token-no-network,
+offline-vs-API dedupe, pin-audit dedupe, schema-valid envelope +
+registered categories), `pipewatch audit --json .` + gate on this repo,
+and a wheel build confirming `pipewatch_data/*.json` is included and
+loads from the installed wheel layout (wheel unzipped outside the repo).
+
 
