@@ -11,10 +11,15 @@ import pipewatch
 from conftest import REPO_ROOT, head, run_cli, write_workflow
 
 SUITE_SCHEMA_DIR = REPO_ROOT / "tests" / "suite_schema"
+# GOSSAMER_SCHEMA_DIR lets a multi-repo checkout (or an installed suite) be
+# the contract source instead of the vendored copy; the vendored copy stays
+# as the hermetic default for CI. Refresh it with
+# `gossamer export-schema --dest tests/suite_schema`.
+SCHEMA_DIR = Path(os.environ.get("GOSSAMER_SCHEMA_DIR", SUITE_SCHEMA_DIR))
 LIVE_SCHEMA_DIR = Path(os.environ.get(
     "GOSSAMER_SCHEMA_DIR", REPO_ROOT.parent / "gossamer-suite" / "schema"))
-ENVELOPE = SUITE_SCHEMA_DIR / "finding-envelope.schema.json"
-CATEGORIES = SUITE_SCHEMA_DIR / "categories.json"
+ENVELOPE = SCHEMA_DIR / "finding-envelope.schema.json"
+CATEGORIES = SCHEMA_DIR / "categories.json"
 
 # The categories pipewatch can emit. Checked against the vendored taxonomy
 # (which is always present) and the suite-schema drift test below.
