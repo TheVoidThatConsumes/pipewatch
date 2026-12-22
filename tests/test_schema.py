@@ -28,7 +28,7 @@ PIPEWATCH_CATEGORIES = {
     "mutable-pin", "invalid-pin", "workflow-chain", "runner-drift",
     "pipeline-file-change", "workflow-step-tampering", "self-hosted-runner",
     "coverage-gap", "artifact-integrity", "slopsquatting",
-    "known-vulnerability", "dependency-stale",
+    "known-vulnerability", "dependency-stale", "secret-exposure",
 }
 
 
@@ -176,6 +176,30 @@ jobs:
     assert art[0]["category"] == "artifact-integrity"
     assert art[0]["category"] in _registered_categories()
     assert art[0]["severity"] == "HIGH"
+
+
+def test_secret_exposure_finding_is_registered_and_schema_valid(repo):
+    write_workflow(repo, "secrets.yml", """\
+name: secrets
+on: push
+jobs:
+  call:
+    uses: octo/shared/.github/workflows/deploy.yml@v1
+    secrets: inherit
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo '${{ fromJSON(secrets.CONFIG) }}'
+""")
+    res = run_cli("static", "--json", str(repo))
+    assert res.returncode == 1
+    report = json.loads(res.stdout)
+    _validate(report)
+    sec = [f for f in report["findings"] if f["id"].startswith("PW-SEC-")]
+    assert len(sec) == 2
+    assert {f["category"] for f in sec} == {"secret-exposure"}
+    assert "secret-exposure" in _registered_categories()
+    assert {f["severity"] for f in sec} == {"HIGH"}
 
 
 def test_cache_poisoning_finding_is_registered_and_schema_valid(repo):

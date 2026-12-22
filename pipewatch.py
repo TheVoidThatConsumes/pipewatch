@@ -1143,15 +1143,368 @@ def _check_permissions(docs: dict[str, dict]) -> list[dict]:
                         f"{path}::{job_name}",
                         f"write scopes: {write_scopes}",
                     ))
+    return findings
+
+
+# ── secret exposure: inherit / overprovisioned env / unredacted fromJSON ─────
+
+# A `secrets.X` or `secrets['X']` access. The bracket form is length-capped and
+# cannot span a quote or newline, so matching stays linear on hostile scalars.
+_SECRET_ACCESS_RE = re.compile(
+    r"\bsecrets(?:\s*\.\s*[A-Za-z0-9_]+|\s*\[\s*['\"][^'\"\n]{1,200}['\"]\s*\])",
+    re.IGNORECASE,
+)
+# One context component: `.name` or `['name']`, both bounded.
+_CTX_PART = r"(?:\.[A-Za-z0-9_-]+|\[\s*['\"][^'\"\n]{1,200}['\"]\s*\])"
+# The `outputs` component of the needs context, dotted or bracketed.
+_CTX_OUTPUTS = r"(?:\s*\.\s*outputs|\s*\[\s*['\"]outputs['\"]\s*\])"
+# needs.<id>.outputs.<name> -- an upstream job output, possibly secret-derived.
+# Dotted and bracket access are equivalent at every level:
+# needs['build'].outputs.matrix, needs.build.outputs['matrix'],
+# needs['build']['outputs']['matrix'].
+_NEEDS_OUTPUT_RE = re.compile(
+    r"\bneeds\s*" + _CTX_PART + _CTX_OUTPUTS + _CTX_PART,
+    re.IGNORECASE,
+)
+# Every way a run: block can reach an env var: $VAR / ${VAR} (sh, bash),
+# $env:VAR (PowerShell), %VAR% (cmd), and ${{ env.VAR }} (GitHub expression).
+_SHELL_VAR_REF_RE = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]{0,200})")
+_POWERSHELL_ENV_REF_RE = re.compile(
+    r"\$env:([A-Za-z_][A-Za-z0-9_]{0,200})", re.IGNORECASE)
+_CMD_ENV_REF_RE = re.compile(r"%([A-Za-z_][A-Za-z0-9_]{0,200})%")
+_ENV_CTX_REF_RE = re.compile(r"\benv\.([A-Za-z_][A-Za-z0-9_]{0,200})")
+# GitHub-owned actions. setup-*/upload-*/download-*/cache/checkout are all
+# published under actions/, so this owner check covers "known setup/upload
+# actions" without a version-dependent allowlist.
+_FIRST_PARTY_ACTION_OWNERS = frozenset({"actions", "github"})
+_MAX_SECRET_FINDINGS = 100
+_MAX_SECRET_EXPR_CHARS = 300
+_MAX_SECRET_EXPRS_PER_GROUP = 5   # per evidence group (up to 3 groups)
+
+
+def _secret_env_vars(env) -> list[str]:
+    """Sorted env var names whose value reads from the secrets context."""
+    return sorted(
+        str(k) for k, v in _as_dict(env).items()
+        if isinstance(v, str) and _SECRET_ACCESS_RE.search(v)
+    )
+
+
+def _expr_close(text: str, start: int) -> int:
+    """Index of the ``}}`` closing the expression opened at ``start``, or -1.
+
+    Quote-aware: a ``}}`` inside a quoted expression string does not close
+    the expression (``${{ format('}}', secrets.X) }}``). One forward pass,
+    so the whole expression scan stays linear.
+    """
+    i, n = start + 3, len(text)
+    quote = None
+    while i < n - 1:
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                # '' inside a single-quoted string is an escaped quote.
+                if quote == "'" and text[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+            elif ch == "\\" and quote == '"':
+                i += 2
+                continue
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "}" and text[i + 1] == "}":
+            return i
+        i += 1
+    return -1
+
+
+def _iter_expressions(text: str):
+    """Yield the body of every ``${{ ... }}`` expression in text.
+
+    Linear scan (find opener, then a quote-aware close), same approach as
+    _dangerous_contexts: no regex backtracking on hostile scalars.
+    """
+    if not isinstance(text, str) or not text:
+        return
+    i, n = 0, len(text)
+    while i < n:
+        start = text.find("${{", i)
+        if start < 0:
+            return
+        end = _expr_close(text, start)
+        if end < 0:
+            return
+        yield text[start + 3:end]
+        i = end + 2
+
+
+def _fromjson_args(expr: str) -> list[str]:
+    """Argument text of every fromJSON(...) call in one expression body.
+
+    Function names are case-insensitive like GitHub's. Parentheses are
+    balanced by one forward scan, so the total work is linear in the
+    expression length even for ``fromJSON(`` repeated without a closer.
+    """
+    out: list[str] = []
+    lower = expr.lower()
+    i, n = 0, len(lower)
+    while i < n:
+        j = lower.find("fromjson", i)
+        if j < 0:
+            break
+        if j > 0 and (lower[j - 1].isalnum() or lower[j - 1] == "_"):
+            i = j + len("fromjson")
+            continue  # part of a longer identifier, not the function
+        k = j + len("fromjson")
+        while k < n and lower[k].isspace():
+            k += 1
+        if k >= n or lower[k] != "(":
+            i = k
+            continue
+        depth, arg_start = 1, k + 1
+        k += 1
+        while k < n and depth:
+            if lower[k] == "(":
+                depth += 1
+            elif lower[k] == ")":
+                depth -= 1
+            k += 1
+        out.append(expr[arg_start:k - 1 if depth == 0 else n].strip())
+        i = k
+    return out
+
+
+def _shell_var_refs(text: str) -> set[str]:
+    """Env var names a run: block can expand, in one pass per shell syntax.
+
+    Covers $VAR / ${VAR} (sh, bash), $env:VAR (PowerShell) and %VAR% (cmd).
+    Precomputed once per run so checking N env vars is not N full rescans.
+    """
+    if not isinstance(text, str) or not text:
+        return set()
+    refs = set(_SHELL_VAR_REF_RE.findall(text))
+    refs.update(_POWERSHELL_ENV_REF_RE.findall(text))
+    refs.update(_CMD_ENV_REF_RE.findall(text))
+    return refs
+
+
+def _norm_expr(expr: str) -> str:
+    """Whitespace-collapsed, lowercased expression body for vector matching."""
+    return " ".join(expr.split()).lower()
+
+
+def _is_third_party_action(uses: str) -> bool:
+    """A non-local action outside the GitHub-owned actions/ and github/."""
+    ref = uses.strip()
+    if not ref or ref.startswith("./"):
+        return False
+    if ref.startswith("docker://"):
+        return True
+    action = ref.split("@", 1)[0]
+    if not _GITHUB_ACTION_RE.match(action):
+        return False  # unresolved expression: ownership cannot be proven
+    return action.split("/", 1)[0].lower() not in _FIRST_PARTY_ACTION_OWNERS
+
+
+def _expr_display(expr: str) -> str:
+    return "${{ " + expr.strip()[:_MAX_SECRET_EXPR_CHARS] + " }}"
+
+
+def _cap_exprs(exprs: list[str]) -> str:
+    shown = exprs[:_MAX_SECRET_EXPRS_PER_GROUP]
+    text = "; ".join(shown)
+    if len(exprs) > len(shown):
+        text += f"; (+{len(exprs) - len(shown)} more)"
+    return text
+
+
+def _check_secret_exposure(docs: dict[str, dict]) -> list[dict]:
+    """Flag secrets handling that is provably overexposed or unredacted.
+
+    One family (PW-SEC-*), three groups:
+
+    - ``secrets: inherit`` on a job: every caller secret is exposed to the
+      callee. HIGH for a non-local callee, MEDIUM for a local
+      ./.github/workflows/... callee (still overprovisioned, but the blast
+      radius is this repository's own workflow code).
+    - Overprovisioned secrets: a workflow- or job-level ``env:`` value reading
+      ``secrets.*`` (exported to every step in scope), or a step ``env:``
+      secret handed to a third-party action.
+    - Unredacted ``fromJSON``: ``fromJSON(secrets.X)`` or
+      ``fromJSON(needs.*.outputs.*)`` interpolated into a ``run:`` block,
+      directly or through an env var the shell expands. A direct
+      ``${{ secrets.X }}`` in ``run:`` is flagged as the stronger case.
+
+    A secret vector that is also an injection vector in the *same
+    expression* (a dangerous context in the same run expression, or the
+    same tainted env var) is left to the script-injection check. A distinct
+    vector in the same step is still reported.
+    """
+    entries: list[tuple[tuple, dict]] = []
+
+    def add(order: tuple, severity: str, title: str, description: str,
+            location: str, evidence: str) -> None:
+        entries.append((order, _finding(
+            "", severity, "secret-exposure", title, description,
+            location, evidence)))
+
+    for path in sorted(docs):
+        doc = docs[path]
+        workflow_env = _as_dict(doc.get("env"))
+        workflow_secrets = _secret_env_vars(workflow_env)
+        if workflow_secrets:
+            add((path, "", -1, 1, ""), "MEDIUM",
+                f"Secret in workflow-level env: {path}",
+                "A workflow-level env: value reads the secrets context, so "
+                "every job and step in the workflow receives it -- including "
+                "third-party actions that never need it. Move each secret to "
+                "the step that consumes it.",
+                path, f"env from secrets: {workflow_secrets}")
+        for job_name, job_def in _iter_jobs(doc):
+            callee = _as_str(job_def.get("uses")).strip()
             if job_def.get("secrets") == "inherit":
-                findings.append(_finding(
-                    f"PW-PERM-{len(findings)+1:03d}", "MEDIUM",
-                    "permission-misconfig",
+                is_local = callee.startswith("./")
+                add((path, job_name, -1, 1, ""),
+                    "MEDIUM" if is_local else "HIGH",
                     f"secrets: inherit in {path}::{job_name}",
-                    f"Job '{job_name}' passes all secrets to a called workflow. "
-                    "Pass only the specific secrets each called workflow needs.",
+                    f"Job '{job_name}' passes every caller secret to the "
+                    f"called workflow '{callee or '<unresolved>'}'. "
+                    + ("The callee is a local workflow (same repository), so "
+                       "the exposure is bounded by this repo's own workflow "
+                       "code -- still overprovisioned."
+                       if is_local else
+                       "The callee is not a local workflow, so an external "
+                       "workflow receives every secret the caller has.")
+                    + " Pass only the specific secrets it needs.",
                     f"{path}::{job_name}",
-                ))
+                    f"callee={callee or '<none>'}  "
+                    f"scope={'local' if is_local else 'remote'}")
+            job_env = _as_dict(job_def.get("env"))
+            job_secrets = _secret_env_vars(job_env)
+            if job_secrets:
+                add((path, job_name, -1, 2, ""), "MEDIUM",
+                    f"Secret in job-level env: {path}::{job_name}",
+                    f"Job '{job_name}' exports a secrets-derived env: value "
+                    "to every step in the job, including third-party "
+                    "actions. Scope it to the step that needs it.",
+                    f"{path}::{job_name}",
+                    f"env from secrets: {job_secrets}")
+            for idx, step in _iter_steps(job_def):
+                location = f"{path}::{job_name}::step[{idx}]"
+                step_name = _as_str(step.get("name")).strip()
+                label = step_name or f"step[{idx}]"
+                uses = _as_str(step.get("uses")).strip()
+                step_env = _as_dict(step.get("env"))
+                run = _as_str(step.get("run"))
+                run_exprs = list(_iter_expressions(run))
+                # PW-09's vectors for this step: run expressions carrying a
+                # user-controlled context, and tainted step env vars. Only a
+                # secret on the same vector is deduped below.
+                injection_run = {_norm_expr(e) for e in run_exprs
+                                 if _dangerous_contexts("${{" + e + "}}")}
+                injection_env = set(_tainted_env(step_env))
+                if uses and _is_third_party_action(uses):
+                    step_secrets = [v for v in _secret_env_vars(step_env)
+                                    if v not in injection_env]
+                    if step_secrets:
+                        add((path, job_name, idx, 3, ""), "MEDIUM",
+                            f"Secret passed to third-party action: {location}",
+                            f"Step '{label}' passes {step_secrets} via env: to "
+                            f"the third-party action '{uses}'. The action "
+                            "process can read every env var it is given; a "
+                            "compromised or malicious action can exfiltrate "
+                            "them. Pass only what the action needs, via with:.",
+                            location,
+                            f"step={label}  uses={uses}  "
+                            f"env from secrets: {step_secrets}")
+                if not run:
+                    continue
+                # One pass over run for every way it can reach an env var
+                # ($VAR, ${VAR}, $env:VAR, %VAR%, ${{ env.VAR }}), then a
+                # set lookup per var -- not one rescan per env var.
+                run_refs = _shell_var_refs(run)
+                run_refs.update(_ENV_CTX_REF_RE.findall(run))
+                direct: list[str] = []
+                fromjson_secret: list[str] = []
+                fromjson_needs: list[str] = []
+                for expr in run_exprs:
+                    if _norm_expr(expr) in injection_run:
+                        continue  # same expression: PW-09 owns this vector
+                    args = _fromjson_args(expr)
+                    has_fj_secret = any(_SECRET_ACCESS_RE.search(a) for a in args)
+                    has_fj_needs = any(_NEEDS_OUTPUT_RE.search(a) for a in args)
+                    shown = _expr_display(expr)
+                    # Every category of one expression is recorded: a direct
+                    # secret next to fromJSON(needs...) stays HIGH.
+                    if has_fj_secret:
+                        fromjson_secret.append(shown)
+                    if has_fj_needs:
+                        fromjson_needs.append(shown)
+                    if not has_fj_secret and _SECRET_ACCESS_RE.search(expr):
+                        direct.append(shown)
+                # fromJSON assigned to env, then expanded by the shell. The
+                # effective env is workflow < job < step, like GitHub; any
+                # value shadows the outer scope (GitHub stringifies env).
+                effective_env: dict[str, tuple[str, str]] = {}
+                for scope, scope_env in (("workflow", workflow_env),
+                                         ("job", job_env),
+                                         ("step", step_env)):
+                    for var, val in _as_dict(scope_env).items():
+                        effective_env[str(var)] = (
+                            scope, val if isinstance(val, str) else "")
+                for var, (scope, val) in effective_env.items():
+                    if var not in run_refs:
+                        continue
+                    if scope == "step" and var in injection_env:
+                        continue  # same env vector: PW-09 owns it
+                    for expr in _iter_expressions(val):
+                        args = _fromjson_args(expr)
+                        shown = f"{scope} env {var} = {_expr_display(expr)}"
+                        if any(_SECRET_ACCESS_RE.search(a) for a in args):
+                            fromjson_secret.append(shown)
+                        if any(_NEEDS_OUTPUT_RE.search(a) for a in args):
+                            fromjson_needs.append(shown)
+                if not (direct or fromjson_secret or fromjson_needs):
+                    continue
+                severity = "HIGH" if (direct or fromjson_secret) else "MEDIUM"
+                desc = "Secret material reaches a shell command in this step."
+                if direct:
+                    desc += (" A secret is interpolated directly into run:; "
+                             "GitHub masks the exact value, but masking is "
+                             "best-effort and the value is still expanded by "
+                             "the shell.")
+                if fromjson_secret:
+                    desc += (" fromJSON(secrets.X) expands a JSON secret blob "
+                             "into an object -- the individual values inside "
+                             "it are not individually masked, so printing "
+                             "them leaks the secret.")
+                if fromjson_needs:
+                    desc += (" fromJSON(needs.*.outputs.*) expands an upstream "
+                             "output; when it carries secret-derived JSON, "
+                             "the individual values are not individually "
+                             "masked either.")
+                evidence = [f"step={label}"]
+                if direct:
+                    evidence.append(f"direct secret in run: {_cap_exprs(direct)}")
+                if fromjson_secret:
+                    evidence.append(f"fromJSON secret: {_cap_exprs(fromjson_secret)}")
+                if fromjson_needs:
+                    evidence.append(
+                        f"fromJSON needs output: {_cap_exprs(fromjson_needs)}")
+                add((path, job_name, idx, 0, ""), severity,
+                    f"Secret exposure in run: {location}",
+                    f"Step '{label}': {desc}", location,
+                    "  ".join(evidence))
+
+    entries.sort(key=lambda e: e[0])
+    findings = [finding for _, finding in entries[:_MAX_SECRET_FINDINGS]]
+    for i, finding in enumerate(findings, 1):
+        finding["id"] = f"PW-SEC-{i:03d}"
+    if len(entries) > _MAX_SECRET_FINDINGS:
+        findings[-1]["evidence"] += (
+            f"  (finding cap {_MAX_SECRET_FINDINGS} reached: "
+            f"{len(entries) - _MAX_SECRET_FINDINGS} more not reported)")
     return findings
 
 
@@ -2006,6 +2359,8 @@ def static_analysis(repo: Path) -> list[dict]:
         _check_pr_target_misuse(docs)
         + _check_script_injection(docs)
         + _check_permissions(docs)
+        # The secret check dedupes itself against PW-09 per expression.
+        + _check_secret_exposure(docs)
         + _check_self_hosted(docs)
         + _check_workflow_run_chains(docs)
         + _check_artifact_credential_leaks(docs)

@@ -1075,6 +1075,229 @@ cache-poisoning check, `python3 pipewatch.py audit --json .`
 (0 findings, exit 0) and `python3 scripts/gate_report.py <report.json>`
 (0 blocking) on this repo.
 
+---
 
+## Addendum 12 (Dec 22 2026) — PW-I5: secrets handling (inherit, overprovisioned, unredacted fromJSON)
+
+New static check `_check_secret_exposure`, one rule family `PW-SEC-*`
+emitted by `static` and `audit`. Three groups: `secrets: inherit`,
+overprovisioned secret `env:`, and unredacted `fromJSON`/direct secrets
+reaching a `run:` block.
+
+### Category (taxonomy is controller-owned)
+
+`secret-exposure` is already registered (currently `used_by:
+["tokenwatch"]`). The vendored `categories.json` was **not** edited; the
+upstream change to request from the controller is adding `pipewatch` to
+that slug's `used_by`.
+
+### Rule semantics
+
+- **`secrets: inherit`** on a job: every caller secret is handed to the
+  callee. `HIGH` when the callee is not a local workflow, `MEDIUM` when it
+  is `./.github/workflows/...` (still overprovisioned, but the blast radius
+  is this repository's own workflow code). An unresolved callee
+  (`uses: ${{ inputs.workflow }}`) or a missing `uses:` is treated as
+  remote (conservative). The finding names the job and the callee.
+- **Overprovisioned secrets** (provable cases only):
+  - a workflow- or job-level `env:` value that reads `secrets.*` is
+    exported to every step in scope, including third-party actions;
+  - a step `env:` secret handed to a third-party action.
+- **Unredacted `fromJSON`**: `fromJSON(secrets.X)` or
+  `fromJSON(needs.*.outputs.*)` interpolated into `run:` directly, or
+  assigned to an env var that the shell expands (`$VAR` / `${VAR}`).
+  Severity: `HIGH` when secret-derived (`fromJSON(secrets.*)` or a direct
+  `${{ secrets.X }}` in `run:`), `MEDIUM` for `fromJSON(needs.*.outputs.*)`
+  (an output is not necessarily secret, but when it carries secret JSON its
+  individual values are not individually masked). One merged finding per
+  step, with the step name and the expressions in the evidence.
+
+### Judgment calls
+
+- **`secrets: inherit` moved out of `_check_permissions`.** It used to be a
+  `PW-PERM`/`permission-misconfig` MEDIUM finding; it is now owned by
+  `PW-SEC` so the same condition is never reported twice. `_check_permissions`
+  is otherwise unchanged.
+- **Job-level env is included** alongside workflow-level env: it is
+  exposed to every step in the job exactly like workflow-level env is to
+  every step in the workflow. Both are `MEDIUM`; the location distinguishes
+  them (`path` vs `path::job`).
+- **Third-party action** = a non-local `uses:` outside the GitHub-owned
+  `actions/` and `github/` owners (case-insensitive). `docker://` images
+  are third-party. `actions/setup-*` and `actions/upload-*` are covered by
+  the `actions/` owner, so the "known setup/upload action" exemption needs
+  no version-dependent allowlist. Local `./...` refs and unresolved
+  `uses:` expressions are not flagged (ownership cannot be proven).
+- **`with:` mappings are deliberately out of scope** for the third-party
+  rule. Many legitimate actions take a token as an input; the `env:` case
+  is the one where the whole process environment is readable by the action.
+- **Env values must actually reach the shell.** A `fromJSON` env var that
+  the step's `run:` never references is not reported. Effective env
+  precedence is workflow < job < step, like GitHub, and the evidence says
+  which scope supplied the variable.
+- **`fromJSON` in `with:` or in a non-`run` step is not reported** -- it is
+  an action input, not a shell expansion.
+- **Dedupe with PW-09**: `static_analysis` passes the step locations already
+  reported by `_check_script_injection` into `_check_secret_exposure`; a
+  step with an injection finding is never also a secret-exposure finding.
+  Called on its own (tests), the check takes an empty suppression set.
+- **Deterministic and bounded**: findings are sorted by
+  (path, job, step index, rule group) before IDs are assigned, so dict
+  order cannot change the output. Expressions are scanned linearly
+  (`${{` ... `}}` by `find`, `fromJSON(` arguments by balanced-paren scan),
+  the secret-access and needs-output patterns are bounded and
+  backtracking-free, the displayed expression is capped at 300 chars, at
+  most 5 expressions appear per finding, and findings are capped at 100
+  with a truncation note on the last one. `_STEP_FIELDS`/`hash_step()` are
+  untouched, so baseline fingerprints do not change.
+
+### Residual risks
+
+- Static only: whether a secret is actually set, what a `fromJSON` blob
+  contains, and whether an action is malicious at run time are not
+  knowable offline.
+- `secrets: inherit` is flagged even when the callee is trusted; the
+  severity split is the only differentiation.
+- A third-party action receiving a secret through `with:` rather than
+  `env:` is not reported by this rule.
+- Masking is best-effort: a direct secret in `run:` is still reported even
+  though GitHub masks the exact value, because transformed/partial values
+  are not masked.
+- `env:` indirection through a file (`$GITHUB_ENV`) or a composite action's
+  internals is not followed.
+- The suppression with PW-09 means a step that is both injectable and
+  secret-exposing is reported once, as injection; the secret context is
+  visible in that finding's evidence only if the injection expression
+  itself includes it.
+
+### Version
+
+Stays 0.9.0, following the same convention as PW-I2/PW-I3/PW-I4.
+
+### Verified
+
+`python3 -m pytest -q` (full suite; new tests cover inherit remote
+(HIGH)/local (MEDIUM)/unresolved, workflow- and job-level secret env,
+third-party step env secret incl. `docker://`, first-party setup and local
+action safe cases, fromJSON secret (HIGH) and needs output (MEDIUM) in
+`run:`, fromJSON through step/workflow env, env unused in run, fromJSON in
+`with:`, nested fromJSON arguments, direct and bracket secret access,
+merged direct+fromJSON finding, checkout `with:` token safe, plain masked
+env-secret safe, needs output without fromJSON safe, PW-09 dedupe,
+deterministic ordering, hostile unclosed scalar, schema-valid envelope +
+registered category), `python3 pipewatch.py audit --json .` (0 findings,
+exit 0) and `python3 scripts/gate_report.py <report.json>` (0 blocking) on
+this repo.
+
+---
+
+## Addendum 13 (Dec 23 2026) — PW-I5 review follow-up (CONCERNS)
+
+An independent review of Addendum 12 returned CONCERNS. All items are
+fixed in the working tree; this addendum supersedes the conflicting
+sentences in Addendum 12 (they are left in place as history).
+
+### 1. Dedupe narrowed to the same vector
+
+The old dedupe suppressed every `PW-SEC` step finding when `PW-09` had any
+finding on that step, so a step with a tainted `TITLE` env lost a distinct
+`TOKEN` secret env (third-party action) or a distinct `fromJSON` in `run:`.
+`_check_secret_exposure` no longer takes a suppressed-location set. It
+computes PW-09's vectors for the step itself -- run expressions containing a
+dangerous context, and tainted step env var names -- and suppresses only:
+
+- a run expression that is the *same* expression (whitespace-collapsed,
+  lowercased), and
+- a step-scope env var that is the *same* tainted var.
+
+A distinct vector in the same step is always kept. Regression tests cover
+both review repros plus the same-expression dedupe case.
+
+### 2. Near-linear hostile cost
+
+`_run_references_var` rescanned the whole `run:` string per env var
+(env-vars x run-length). Replaced by `_shell_var_refs(text)`, one pass per
+shell syntax over `run:`, then a set lookup per var. A work-counter test
+asserts `_shell_var_refs` is called once per step, not once per env var.
+Measured with the review's shape (`"${" * 100000` and 5000
+`fromJSON(secrets.C)` env vars): 18.7 s before, 0.036 s after.
+
+### 3. Bracket access for needs outputs
+
+`_NEEDS_OUTPUT_RE` now accepts `.name` or `['name']` for every component:
+`needs['build'].outputs.matrix`, `needs.build.outputs['matrix']` and the
+fully bracketed form all match, consistent with `secrets[...]`. Tested.
+
+### 4. Windows shell expansions
+
+A fromJSON env var is now also considered reached when `run:` expands it as
+`$env:CFG` (PowerShell) or `%CFG%` (cmd). All three syntaxes (plus
+`$VAR`/`${VAR}`) are collected in the same single pass. Tested.
+
+### 5. `${{ env.CFG }}` interpolation
+
+`env.CFG` inside a `run:` expression now counts as a reference to `CFG`, so
+a fromJSON-secret env var interpolated by GitHub (not just expanded by the
+shell) is flagged. Tested.
+
+### 6. Every category per expression
+
+Classification no longer uses an `elif` chain. One expression can be
+recorded as direct-secret, fromJSON-secret and fromJSON-needs at once, so
+`${{ secrets.A || fromJSON(needs.b.outputs.c) }}` stays HIGH and its
+evidence lists both facts. Tested.
+
+### 7. Expression cap naming
+
+The constant is `_MAX_SECRET_EXPRS_PER_GROUP` (was
+`..._PER_FINDING`): the cap is 5 per evidence group, and a finding has up
+to three groups (direct, fromJSON secret, fromJSON needs), so up to 15
+expressions can appear. The Addendum 12 sentence saying "at most 5
+expressions appear per finding" is superseded by this one.
+
+### 8. Non-string env values shadow
+
+Any env value now shadows the outer scope; non-strings are stored as an
+empty string for scanning. `job env CFG: 123` therefore hides a
+workflow-level `CFG`, matching GitHub's stringification, instead of
+producing a HIGH that cites the shadowed workflow value. Tested.
+
+### 9. Quote-aware expression scan
+
+`_iter_expressions` uses `_expr_close`, a quote-aware forward scan: a
+`}}` inside a quoted expression string (`${{ format('}}', secrets.X) }}`)
+no longer truncates the expression. `''` is treated as an escaped quote
+inside a single-quoted string. Still one linear pass. Tested.
+
+### 10. Cap/truncation test
+
+A test builds `_MAX_SECRET_FINDINGS + 1` findings and asserts the cap and
+the truncation note on the last finding.
+
+### 11. Taxonomy
+
+The controller owns `categories.json`; gossamer-suite and its taxonomy
+were left untouched.
+
+### Residual risks (updated)
+
+- The Windows forms are heuristics: `%Y%` inside a bash `date` format or
+  `printf` string could be read as a cmd env reference when an env var of
+  that name is a fromJSON secret. Env var names are matched case-
+  sensitively, while PowerShell env vars are case-insensitive.
+- Everything else from Addendum 12 stands.
+
+### Version
+
+Stays 0.9.0.
+
+### Verified
+
+`python3 -m pytest -q` (425 passed: both review repros, same-expression
+dedupe, work counter, bracket needs access x4, Windows forms x2, env
+context interpolation, direct-secret-stays-HIGH, non-string shadow, quoted
+close, finding cap), the measured hostile-input timing above,
+`python3 pipewatch.py audit --json .` (0 findings, exit 0) and
+`python3 scripts/gate_report.py <report.json>` (0 blocking) on this repo.
 
 
