@@ -383,3 +383,104 @@ deliberate choice. The suite is now consistent:
 from a clean copy contains the LICENSE file and
 `License-Expression: Apache-2.0` in METADATA; README license section
 points at Apache 2.0.
+
+---
+
+## Addendum 6 (Dec 22 2026) — adversarial audit remediation (PW-01…PW-19)
+
+A full adversarial audit of the tool produced 19 findings; all are fixed in
+this working tree, with a pytest regression suite added. The changes that
+alter a documented guarantee:
+
+### Baseline trust (manager decision)
+
+The baseline is now **resolved to a verified full commit SHA and required
+to be an ancestor of HEAD** before any git command runs. Baseline content
+that is not hexadecimal is rejected before it can reach git's argument
+parser (previously `--output=/tmp/victim` in `.pipewatch_baseline` was
+passed to `git diff` as an option and truncated the target file).
+`git_head` now checks the exit status of `git rev-parse --verify
+HEAD^{commit}` instead of accepting the literal string "HEAD" in an unborn
+repo. `--commit` on `pipewatch baseline` must be a full SHA.
+
+**Docs corrected to match, not the reverse:** the previous README claim
+that HMAC replay is blocked by the signed timestamp was too strong. The
+HMAC does bind the timestamp, but without trusted external monotonic state
+an older *ancestor* baseline is indistinguishable from a legitimate one.
+What is enforced is ancestry against HEAD plus the HMAC and
+format-downgrade checks; the README now says exactly that.
+
+### Other behavioral changes
+
+- **File safety**: pipeline discovery accepts only regular non-symlink
+  files whose resolved path is inside the repo, reads with `O_NOFOLLOW`,
+  caps reads at 1 MiB, and caches one read per file per run.
+- **Bounded YAML**: a custom SafeLoader caps aliases (50), nodes (20k) and
+  depth (100); hashing canonicalizes under a depth/node budget. A sub-KB
+  alias bomb that previously took >60s/367MB now completes in milliseconds.
+- **Shape validation**: every workflow/job/step/env/uses/permissions access
+  is isinstance-guarded; YAML errors, RecursionError, non-UTF-8 content and
+  malformed baseline JSON produce a clean skip/error path instead of a
+  traceback.
+- **Static checks**: top-level `permissions:` write scopes are flagged;
+  workflow/job/step env scopes are merged; dangerous contexts now include
+  workflow_run/head_commit/commits/inputs; `pull_request_target` counts as
+  an unsafe trigger; `workflow_run_chain` was renamed to the registered
+  `workflow-chain` slug.
+- **Snapshot privacy**: credential-named and secret-looking env values are
+  replaced with `<redacted>`; other non-structural values are stored as a
+  fingerprint of the userinfo-stripped value; files are written 0600 and
+  atomically.
+- **Refused files are visible**: a pipeline file that cannot be analyzed
+  safely (symlink, non-regular, oversized, unreadable) produces a
+  `coverage-gap` finding instead of a silent skip.
+- **OCI refs**: `docker://` refs are handled as OCI images (digest = pinned)
+  and skipped by GitHub SHA verification instead of producing bogus
+  `github.com/docker://` links.
+- **Packaging/CI**: `setuptools>=77` (PEP 639 metadata), `pyyaml<7`,
+  `requires-python >=3.10`, hash-pinned `requirements/ci.txt`, and CI now
+  installs and tests the checkout instead of the PyPI package. The HMAC
+  secret is scoped to the audit step only.
+
+### Follow-up round (same audit, PW-20…PW-27)
+
+- Context matching is a linear single-pass scan (`_dangerous_contexts`)
+  instead of the backtracking `${{ ... }}` regex: a 1 MiB adversarial scalar
+  scans in ~0.5 ms; the old pattern was quadratic (seconds at 16 KiB).
+- The CI gate (`scripts/gate_report.py`) fails closed on any `non_scored`
+  finding and on `summary.non_scored_count`, matching the suite convention.
+- Envelope/taxonomy validation uses vendored copies of the suite schema in
+  `tests/suite_schema/` (drift-checked against a live checkout when present),
+  so it is never skipped in CI.
+- Readable files refused by the YAML safety limits now produce a coverage-gap
+  finding; ancestry errors in a shallow clone say so explicitly; a snapshot
+  write failure is a clean error; `--fail-on none` exits 0 for the
+  coverage-gap envelope in JSON mode.
+- Canonical hashing no longer truncates mapping keys or long scalars.
+
+### Round-2 follow-ups (PW-28, PW-29)
+
+- The scan path records YAML parse refusals exactly like static/audit/pin-audit,
+  so one refused file yields one `coverage-gap` finding in every command.
+- `pipeline-file-change` is suppressed whenever another finding (including a
+  coverage-gap) already references the same file in the same run, per the
+  fallback-only contract in `categories.json`. For a file that cannot be
+  parsed, the coverage-gap finding supersedes the old parse-failure fallback
+  description.
+
+### Residual round (R6, R7)
+
+- Baseline HMAC v2 signs the canonical whole document (commit, timestamp,
+  `hmac_version` and any future field), not just commit+timestamp. v1
+  baselines are still verified but print a deprecation warning; re-sign with
+  `pipewatch baseline`. Ancestry checks are unchanged.
+- Snapshot values are stable salted fingerprints: the salt is derived from
+  `PIPEWATCH_HMAC_KEY` when set, otherwise a random salt is persisted in the
+  snapshot and reused, so rotating a secret is visible as runner drift while
+  the value itself is never written. URL userinfo is stripped before
+  fingerprinting -- a password-only change inside a URL is the documented
+  case that cannot be both safe and drift-visible.
+- `env-diff` never compares fingerprinted values across different salts: it
+  emits a warning instead of false drift (new/removed variables and raw
+  structural values are still compared).
+

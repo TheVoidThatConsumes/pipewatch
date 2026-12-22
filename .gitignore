@@ -3,3 +3,6 @@ build/
 *.egg-info/
 __pycache__/
 *.pyc
+.pytest_cache/
+.pipewatch_env_snapshot.json
+pw-report.json

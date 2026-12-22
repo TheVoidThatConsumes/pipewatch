@@ -29,7 +29,7 @@ Findings are severity-ranked (CRITICAL -> HIGH -> MEDIUM -> LOW -> INFO) and alw
 
 ## Installation
 
-Requires Python 3.12+. `pyyaml` is the only external dependency.
+Requires Python 3.10+. `pyyaml` is the only external dependency.
 
 **Via pip (recommended):**
 
@@ -37,13 +37,17 @@ Requires Python 3.12+. `pyyaml` is the only external dependency.
 pip install pipewatch-cli
 ```
 
+The PyPI distribution is named `pipewatch-cli`; it installs the `pipewatch`
+module and the `pipewatch` command. (The name differs from the command because
+the plain `pipewatch` name on PyPI was not available.)
+
 **Directly from GitHub (no clone required):**
 
 ```
 pip install git+https://github.com/TheVoidThatConsumes/pipewatch.git
 ```
 
-**Copy into your project** -- download `pipewatch.py` and drop it anywhere in the repo you want to monitor. Install `pyyaml` manually:
+**Copy into your project** -- download `pipewatch.py` and drop it anywhere in the repo you want to monitor. `--verify-shas` additionally needs its sibling module `pipewatch_verify.py` in the same directory; every other command works with the single file. Install `pyyaml` manually:
 
 ```
 pip install pyyaml
@@ -126,7 +130,7 @@ pipewatch snapshot [--output FILE]
 
 Tracked tools: `python3`, `python`, `node`, `npm`, `pip`, `pip3`, `git`, `curl`, `wget`, `docker`, `kubectl`, `terraform`, `aws`, `gcloud`, `az`. Volatile per-run variables (`GITHUB_RUN_ID`, `RUNNER_TEMP`, etc.) are excluded to prevent noise on every comparison.
 
-**Credential exclusion:** Environment variables whose names contain `token`, `secret`, `key`, `password`, `passwd`, `pwd`, `auth`, `credential`, `private`, or `api_key` (case-insensitive) are never written to the snapshot file. This prevents secrets such as `GITHUB_TOKEN` or `PIPEWATCH_HMAC_KEY` from being persisted to disk or uploaded to the Actions cache.
+**Credential handling:** env values are never written verbatim unless the variable name is a structural allowlist entry (`PATH`, `LANG`, `SHELL`, ...). Every other value is stored as a salted fingerprint: the salt is derived from `PIPEWATCH_HMAC_KEY` when set, otherwise a random salt is persisted inside the snapshot and reused on later runs. Rotating a secret changes its fingerprint and is reported as runner drift, while the value itself is never written. URLs have their userinfo stripped before fingerprinting (`postgres://user:pass@host` → `postgres://***@host`) -- the one case that cannot be both safe and drift-visible: a password-only change inside a URL is deliberately not reported. Snapshots are written with mode 0600. Fingerprints are change detectors, not a secret vault: with a public salt a low-entropy secret could still be guessed offline.
 
 Add the snapshot file to `.gitignore` to prevent it from being accidentally committed:
 
@@ -180,6 +184,7 @@ pipewatch init-runner [--snapshot-path PATH]
 | `PW-SHA-NNN` | Pinned SHA not found in upstream repo | HIGH |
 | `PW-RUNNER-NNN` | Self-hosted runner | INFO |
 | `PW-ENV-NNN` | Runner environment drift | MEDIUM / LOW |
+| `PW-GAP-001` | No baseline configured -- nothing was compared (`non_scored` coverage gap) | INFO |
 
 ---
 
@@ -228,22 +233,35 @@ Set `PIPEWATCH_HMAC_KEY` before running `baseline`. The baseline is stored as a 
 
 ```
 {
+  "hmac_version": 2,
   "commit": "abc123...",
   "timestamp": "2025-01-01T00:00:00+00:00",
-  "hmac": "<sha256-hmac-of-commit-and-timestamp>"
+  "hmac": "<HMAC-SHA256 of the canonical baseline document minus hmac>"
 }
 ```
 
-The HMAC is computed over both the commit SHA **and** the timestamp, bound together. This protects against two distinct attacks:
+HMAC v2 authenticates the **whole baseline document** — commit, timestamp, version and any field added later are canonicalized and signed together, so no covered field can be added, removed or altered without failing verification. This protects against two distinct attacks:
 
-- **Tampering** -- an attacker who modifies the `commit` field cannot produce a valid HMAC without the key.
-- **Replay** -- an attacker who reverts the baseline file to a previously-valid signed snapshot is also blocked, because the timestamp is part of the signed payload.
+- **Tampering** -- an attacker who modifies any field cannot produce a valid HMAC without the key.
+- **Format downgrade** -- if `PIPEWATCH_HMAC_KEY` is set and the baseline file is plain text, the tool refuses to proceed.
 
-On `scan` or `audit`, the HMAC is verified before the baseline commit is trusted. Any verification failure causes an immediate exit with an error.
+Legacy v1 baselines (HMAC over commit+timestamp only) are still verified but print a deprecation warning; re-sign with `pipewatch baseline` to upgrade. On `scan` or `audit`, the HMAC is verified, and the baseline commit is then resolved to a full SHA and required to be an **ancestor of HEAD** before any git command runs. A baseline replayed from an unrelated history, or one pointing at a commit HEAD does not descend from, fails loudly. Replay of an *older ancestor* is not distinguishable without trusted external state, and the baseline is rejected if it is not a hexadecimal commit SHA at all, so its content can never be interpreted as a git option.
 
-**Format-downgrade protection** -- if `PIPEWATCH_HMAC_KEY` is set and the baseline file is in plain-text format, the tool refuses to proceed. An attacker cannot bypass signing by overwriting the file with an unsigned commit SHA. If you set `PIPEWATCH_HMAC_KEY` for the first time on a repo that already has an unsigned baseline, re-run `pipewatch baseline` to generate a signed one before your next scan.
+If you set `PIPEWATCH_HMAC_KEY` for the first time on a repo that already has an unsigned baseline, re-run `pipewatch baseline` to generate a signed one before your next scan.
 
-Store the key in a CI secret.
+Store the key in a CI secret, scoped to the step that runs the audit.
+
+---
+
+## Exit Codes
+
+| Code | Meaning |
+|---|---|
+| 0 | No findings at or above `--fail-on` (default `info`: any finding fails). |
+| 1 | Findings at or above `--fail-on`. With `--json` a complete envelope is on stdout. |
+| 2 | Tool error (bad baseline, HMAC/ancestry failure, unreadable input, network failure for `--verify-shas`). No findings envelope. |
+
+`--fail-on {none,info,low,medium,high,critical}` is available on `scan`, `audit`, `pin-audit`, `static` and `env-diff`; `--fail-on high` makes the command exit 0 when only MEDIUM findings exist, while errors still exit 2.
 
 ---
 
@@ -265,11 +283,11 @@ Use `init-runner` to add runner environment monitoring alongside the audit step.
 
 ## Design Decisions
 
-**HMAC-signed baselines** -- tamper-evident storage for the known-good commit reference. The HMAC covers both the commit SHA and the timestamp, so an attacker who can write to the repo but wants to suppress findings would need to forge the HMAC, not just overwrite the file or revert it to an older signed state. Attempting to downgrade a signed baseline to unsigned plain text is also refused when `PIPEWATCH_HMAC_KEY` is set.
+**HMAC-signed baselines** -- tamper-evident storage for the known-good commit reference. The HMAC covers both the commit SHA and the timestamp, so an attacker who can write to the repo cannot forge a modified commit or downgrade a signed baseline to plain text while `PIPEWATCH_HMAC_KEY` is set. At use time the baseline must resolve to a real commit that is an ancestor of HEAD; a baseline from an unrelated history is rejected. Older-ancestor replay is out of scope without external monotonic state.
 
-**Volatile variable exclusion** -- `snapshot` strips run-specific GitHub variables so that `env-diff` does not generate noise on every comparison. Only structurally stable variables that could indicate environment manipulation are tracked. Variables whose names suggest credentials are also excluded, so secrets are never written to the snapshot file or the Actions cache.
+**Volatile variable exclusion** -- `snapshot` strips run-specific GitHub variables so that `env-diff` does not generate noise on every comparison. Only structurally stable variables that could indicate environment manipulation are tracked. Non-structural values are salted fingerprints (salt from `PIPEWATCH_HMAC_KEY` or persisted in the snapshot), so a rotated secret still shows up as drift, and the file is 0600 -- secrets are not written in clear text to the snapshot file or the Actions cache.
 
-**Conservative SHA verification** -- `--verify-shas` treats network failures as non-findings. A bad internet connection or GitHub API outage should not produce unexpected HIGH alerts.
+**Fail-loud SHA verification** -- `--verify-shas` raises a hard error when GitHub's API cannot be reached, instead of reporting a clean scan. A network outage must never look like "all pins valid".
 
 **Stdlib-first** -- `pyyaml` is the only dependency. The tool audits supply-chain risk and its own footprint is minimal by design.
 
@@ -282,6 +300,16 @@ Use `init-runner` to add runner environment monitoring alongside the audit step.
 | GitHub Actions (.github/workflows/*.yml) | Full -- file diff, step fingerprinting, static analysis, pin audit. Step evidence includes uses, run first line, or step name. |
 | GitLab CI (.gitlab-ci.yml) | File diff + before_script / script / after_script fingerprinting. Step evidence shows the first command in the changed block. |
 | Jenkins (Jenkinsfile) | File diff + best-effort stage / sh / bat fingerprinting (regex-based, not a Groovy parser). Step evidence shows the first sh/bat command where extractable; falls back to stage name. |
+
+---
+
+## Releasing
+
+The version is duplicated in `pipewatch.py` (`__version__`) and `pyproject.toml` (`version`); a test enforces that they match.
+
+1. Bump both, run `pytest`.
+2. Tag and push: `git tag vX.Y.Z && git push origin vX.Y.Z` -- the release workflow tests and builds the tagged tree and checks the wheel version matches the tag.
+3. Publish manually (needs credentials the CI deliberately does not hold): `python -m build` then `twine upload dist/*` and `gh release create vX.Y.Z dist/* --generate-notes`.
 
 ---
 

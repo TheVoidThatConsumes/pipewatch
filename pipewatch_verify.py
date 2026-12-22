@@ -26,6 +26,7 @@ result.
 
 from __future__ import annotations
 
+import re
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -74,6 +75,8 @@ def verify_pinned_shas(
     make_finding,
     token: Optional[str] = None,
     _version: str = "",
+    read_file=None,
+    load_yaml=None,
 ) -> list[dict]:
     """
     For each SHA-pinned action, verify the commit exists in that repo via
@@ -84,11 +87,15 @@ def verify_pinned_shas(
     but a finding is emitted for *every* affected step so callers see the
     full blast radius of a compromised or deleted commit.
 
-    Dependency-injected (find_pipeline_files, is_sha_pinned, make_finding)
-    rather than imported back from pipewatch.py at module scope, so this
-    file's own import list stays exactly what it needs and nothing more --
-    keeps the isolation the static grep relies on legible by inspection,
-    not just by convention.
+    Dependency-injected (find_pipeline_files, is_sha_pinned, make_finding,
+    read_file, load_yaml) rather than imported back from pipewatch.py at
+    module scope, so this file's own import list stays exactly what it
+    needs and nothing more -- keeps the isolation the static grep relies on
+    legible by inspection, not just by convention.
+
+    Only GitHub-hosted action refs (owner/repo[/subdir]@sha) are checked.
+    `docker://` OCI refs and other schemes have no GitHub commit to look up
+    and are skipped rather than turned into nonsense API URLs.
 
     Raises VerifyNetworkError if the network is unavailable -- does not
     catch it here, so the caller (pipewatch.py's --verify-shas CLI path)
@@ -96,31 +103,49 @@ def verify_pinned_shas(
     """
     findings = []
     verified: dict[tuple[str, str], bool] = {}
+    github_action_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[^@\s]*)?$")
 
     for fpath in find_pipeline_files(repo):
         if fpath.suffix not in (".yml", ".yaml"):
             continue
         try:
-            doc = yaml.safe_load(fpath.read_text(encoding="utf-8", errors="replace"))
-        except (yaml.YAMLError, OSError):
+            content = (read_file(fpath, repo) if read_file
+                       else fpath.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+        if content is None:
+            continue
+        try:
+            doc = load_yaml(content) if load_yaml else yaml.safe_load(content)
+        except yaml.YAMLError:
             continue
         if not isinstance(doc, dict):
             continue
+        jobs = doc.get("jobs")
+        if not isinstance(jobs, dict):
+            continue
 
         rel = str(fpath.relative_to(repo))
-        for job, job_def in (doc.get("jobs") or {}).items():
+        for job, job_def in jobs.items():
             if not isinstance(job_def, dict):
                 continue
-            for idx, step in enumerate(job_def.get("steps") or []):
+            steps = job_def.get("steps")
+            if not isinstance(steps, list):
+                continue
+            for idx, step in enumerate(steps):
                 if not isinstance(step, dict) or "uses" not in step:
                     continue
-                ref: str = step["uses"]
-                if ref.startswith("./") or "@" not in ref or not is_sha_pinned(ref):
+                ref = step["uses"]
+                if not isinstance(ref, str):
+                    continue
+                if ref.startswith("./") or ref.startswith("docker://"):
+                    continue
+                if "@" not in ref or not is_sha_pinned(ref):
                     continue
                 action, _, sha = ref.rpartition("@")
-                parts = action.split("/")
-                if len(parts) < 2:
+                if not github_action_re.match(action):
                     continue
+                parts = action.split("/")
                 owner, repo_name = parts[0], parts[1]
                 key = (f"{owner}/{repo_name}", sha)
                 if key not in verified:

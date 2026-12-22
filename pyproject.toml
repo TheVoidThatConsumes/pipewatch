@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -9,19 +9,27 @@ description = "Integrity monitoring and static analysis for CI/CD pipelines"
 readme = {file = "README.md", content-type = "text/markdown"}
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-requires-python = ">=3.12"
+# 3.10 is the real floor: the code only needs PEP 604-style annotations
+# (postponed via __future__), builtin generics and dataclasses.
+requires-python = ">=3.10"
 keywords = ["security", "ci-cd", "pipeline", "integrity", "static-analysis", "devops"]
-dependencies = ["pyyaml>=6.0"]
+# Upper bound: PyYAML 7 is a new major and its loader API is not guaranteed.
+dependencies = ["pyyaml>=6.0,<7"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: Console",
   "Intended Audience :: Developers",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Topic :: Security",
   "Topic :: Software Development :: Quality Assurance",
 ]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "jsonschema>=4"]
 
 [project.urls]
 Homepage = "https://github.com/TheVoidThatConsumes/pipewatch"
@@ -33,3 +41,6 @@ pipewatch = "pipewatch:main"
 
 [tool.setuptools]
 py-modules = ["pipewatch", "pipewatch_verify"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

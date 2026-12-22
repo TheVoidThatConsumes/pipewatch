@@ -1,5 +1,5 @@
 """
-pipewatch v0.2.0 — Integrity monitoring and static analysis for CI/CD pipelines
+pipewatch — Integrity monitoring and static analysis for CI/CD pipelines
 
 
 Usage:
@@ -23,21 +23,46 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 import yaml
+from yaml.events import AliasEvent
 
 __version__ = "0.7.3"
 
 _BASELINE_FILE = ".pipewatch_baseline"
 _SNAPSHOT_FILE = ".pipewatch_env_snapshot.json"
-_SHA_RE = re.compile(r"^[0-9a-f]{40}$|^[0-9a-f]{64}$", re.IGNORECASE)
+# Full object name: 40 hex (SHA-1 repos) or 64 hex (SHA-256 repos).
+_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$", re.IGNORECASE)
+# Abbreviated-but-hex-only input accepted from the baseline file / --baseline;
+# always resolved to a full commit SHA before it reaches a git command.
+_HEX_RE = re.compile(r"^[0-9a-f]{4,64}$", re.IGNORECASE)
 _STEP_FIELDS = ("uses", "run", "with", "env", "shell")
+
+# Hard limits for reading/parsing pipeline files. A CI workflow is a small
+# text file; anything past these bounds is either a mistake or an attack
+# (symlink to a secret, alias bomb, multi-MB blob) and is refused rather
+# than loaded into memory or expanded.
+_MAX_PIPELINE_BYTES = 1_048_576      # 1 MiB per pipeline file
+_MAX_BASELINE_BYTES = 65_536        # a baseline is a SHA or a tiny signed JSON blob
+_MAX_YAML_NODES = 20_000            # composed nodes in one YAML document
+_MAX_YAML_ALIASES = 50              # *alias references in one YAML document
+_MAX_YAML_DEPTH = 100               # nesting depth of one YAML document
+_MAX_CANON_DEPTH = 150              # deeper than the YAML loader's _MAX_YAML_DEPTH
+_MAX_CANON_NODES = 25_000          # higher than the loader's _MAX_YAML_NODES: every
+                                   # document the loader admits can be hashed in full
+_MAX_FIELD_CHARS = _MAX_PIPELINE_BYTES  # no pipeline string is truncated in practice
+
+_EXIT_FINDINGS = 1
+_EXIT_ERROR = 2
+_FAIL_ON_CHOICES = ("none", "info", "low", "medium", "high", "critical")
 _TRACKED_TOOLS = [
     "python3", "python", "node", "npm", "pip", "pip3",
     "git", "curl", "wget", "docker", "kubectl", "terraform", "aws", "gcloud", "az",
@@ -49,12 +74,19 @@ _IGNORE_VARS: frozenset[str] = frozenset({
     "RUNNER_TEMP", "RUNNER_WORKSPACE", "GITHUB_WORKSPACE",
     "HOME", "TMPDIR", "TMP", "TEMP", "PWD", "_", "TERM", "SHLVL", "OLDPWD",
 })
-# Env var names matching this pattern are excluded from snapshots to prevent
-# writing credentials (tokens, keys, passwords) to disk or the cache store.
-_CREDENTIAL_VAR_RE = re.compile(
-    r"(token|secret|key|password|passwd|pwd|auth|credential|private|api_key)",
-    re.IGNORECASE,
+# Env var names whose raw value is structural rather than secret-bearing.
+# Everything else is stored as a salted fingerprint in snapshots (see
+# _snapshot_env_value).
+_SAFE_ENV_VAR_RE = re.compile(
+    r"^(?:PATH|HOME|SHELL|USER|LOGNAME|LANG|LANGUAGE|TERM|TZ|HOSTNAME"
+    r"|PYTHONPATH|PYTHONHOME|VIRTUAL_ENV|JAVA_HOME|GOPATH|GOROOT"
+    r"|CARGO_HOME|RUSTUP_HOME|NVM_DIR|NODE_PATH|LD_LIBRARY_PATH"
+    r"|PKG_CONFIG_PATH|MANPATH|XDG_[A-Z_]+|LC_[A-Z]+"
+    r"|RUNNER_OS|RUNNER_ARCH|CI|GITHUB_ACTIONS)$"
 )
+# scheme://userinfo@host -> scheme://***@host, so embedded passwords never
+# reach a snapshot file or a finding's evidence.
+_URL_USERINFO_RE = re.compile(r"(://)[^/@\s]+@")
 _SEV_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
 _ANSI = {
     "HIGH": "\033[91m", "CRITICAL": "\033[91m", "MEDIUM": "\033[93m",
@@ -62,27 +94,44 @@ _ANSI = {
 }
 
 # Static analysis patterns
-_DANGEROUS_CTX = re.compile(
-    r"\$\{\{[^}]*("
-    r"github\.event\.pull_request\.(title|body|head\.ref|head\.label)"
-    r"|github\.event\.issue\.(title|body)"
-    r"|github\.event\.comment\.body"
-    r"|github\.event\.discussion\.(title|body)"
-    r"|github\.event\.review\.body"
-    r"|github\.event\.review_comment\.body"
-    r"|github\.head_ref"
-    r")[^}]*\}\}",
-    re.IGNORECASE,
+# User-controlled context prefixes. Matched by plain substring search inside
+# each ${{ ... }} expression (see _dangerous_contexts) -- deliberately not one
+# big regex: `\$\{\{[^}]*...` backtracks quadratically on a hostile scalar.
+_DANGEROUS_PREFIXES = (
+    "github.event.pull_request.title",
+    "github.event.pull_request.body",
+    "github.event.pull_request.head.ref",
+    "github.event.pull_request.head.label",
+    "github.event.issue.title",
+    "github.event.issue.body",
+    "github.event.comment.body",
+    "github.event.discussion.title",
+    "github.event.discussion.body",
+    "github.event.review.body",
+    "github.event.review_comment.body",
+    "github.event.workflow_run.head_branch",
+    "github.event.workflow_run.display_title",
+    "github.event.workflow_run.head_commit.message",
+    "github.event.head_commit.message",
+    "github.event.head_commit.author.name",
+    "github.event.head_commit.author.email",
+    "github.event.inputs.",
+    "inputs.",
+    "github.head_ref",
 )
+_COMMIT_CTX_PREFIX = "github.event.commits["
+_COMMIT_CTX_SUFFIXES = ("].message", "].author.name", "].author.email")
 _GH_HOSTED = re.compile(r"^(ubuntu|windows|macos)", re.IGNORECASE)
 _UNSAFE_TRIGGERS = frozenset({
-    "pull_request", "issues", "issue_comment",
+    "pull_request", "pull_request_target", "issues", "issue_comment",
     "pull_request_review", "pull_request_review_comment",
 })
 _GITLAB_RESERVED = frozenset({
     "stages", "variables", "include", "default", "workflow",
     "image", "services", "before_script", "after_script", "cache", "artifacts",
 })
+# owner/repo[/subdir] -- the only uses: refs that are GitHub-hosted actions.
+_GITHUB_ACTION_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[^@\s]*)?$")
 
 # Jenkinsfile patterns (best-effort — Groovy DSL has no Python parser)
 _JENKINS_STAGE = re.compile(r"stage\s*\(\s*['\"]([^'\"]+)['\"]\s*\)")
@@ -92,52 +141,399 @@ _JENKINS_SH = re.compile(
 )
 
 
-# ── pipeline file discovery ───────────────────────────────────────────────────
+# ── pipeline file discovery and safe loading ─────────────────────────────────
+
+# One read per file per run: every detector sees the same bytes, and a file
+# cannot change between the diff pass and the fingerprint pass (TOCTOU).
+# Keyed by resolved absolute path so two repos sharing a relative path can
+# never poison each other's entries.
+_read_cache: dict[str, Optional[str]] = {}
+# Files a detector wanted to read but refused to (symlink, oversized,
+# unreadable, ...): surfaced as coverage-gap findings, never a silent skip.
+_read_refusals: dict[str, tuple[Path, str]] = {}
+# Files that were readable but could not be parsed within the YAML safety
+# limits: also a coverage gap, not a clean result.
+_parse_refusals: dict[str, tuple[Path, str]] = {}
+
+
+def _reset_read_cache() -> None:
+    _read_cache.clear()
+    _read_refusals.clear()
+    _parse_refusals.clear()
+
+
+def _record_parse_refusal(path: Path, exc: yaml.YAMLError) -> None:
+    reason = ("exceeds YAML safety limits" if isinstance(exc, _LimitExceeded)
+              else "is not valid YAML")
+    _parse_refusals[_cache_key(path)] = (path, reason)
+
+
+def _cache_key(path: Path) -> str:
+    try:
+        return str(path.resolve(strict=False))
+    except OSError:
+        return str(path)
+
+
+def _pipeline_path_refusal(path: Path, repo: Path) -> Optional[str]:
+    """Why this pipeline candidate must not be read, or None when it is safe.
+
+    Rejects symlinks, non-regular files, oversized files and anything whose
+    resolved location escapes the repository (/proc/self/environ, ~/.ssh,
+    ...). A path that does not exist is not a candidate at all.
+    """
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        return "is a symlink"
+    if not stat.S_ISREG(st.st_mode):
+        return "is not a regular file"
+    if st.st_size > _MAX_PIPELINE_BYTES:
+        return f"is larger than {_MAX_PIPELINE_BYTES} bytes"
+    try:
+        path.resolve(strict=True).relative_to(repo.resolve())
+    except (OSError, ValueError):
+        return "resolves outside the repository"
+    return None
+
+
+def _is_safe_pipeline_path(path: Path, repo: Path) -> bool:
+    return _pipeline_path_refusal(path, repo) is None
+
+
+def _read_pipeline_file(path: Path, repo: Path) -> Optional[str]:
+    """Read a pipeline file once per run, safely and with a size cap.
+
+    O_NOFOLLOW stops the final component being swapped for a symlink between
+    the lstat check and the open; the fstat of the open descriptor is compared
+    with the earlier lstat (dev+inode) so an intermediate-directory swap is
+    caught too; at most _MAX_PIPELINE_BYTES is read. Returns None when the
+    file is unsafe, unreadable or oversized and records the reason in
+    _read_refusals.
+    """
+    key = _cache_key(path)
+    if key in _read_cache:
+        return _read_cache[key]
+    content: Optional[str] = None
+    refusal = _pipeline_path_refusal(path, repo)
+    if refusal is None:
+        fd = -1
+        before = None
+        try:
+            before = path.lstat()
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_NONBLOCK", 0))
+        except OSError as e:
+            refusal = f"could not be opened ({e.strerror or e})"
+        if fd >= 0:
+            try:
+                after = os.fstat(fd)
+                if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+                    refusal = "changed while it was being opened"
+                elif not stat.S_ISREG(after.st_mode):
+                    refusal = "is not a regular file"
+                else:
+                    with os.fdopen(fd, "rb") as fh:
+                        fd = -1  # fdopen owns the descriptor now
+                        data = fh.read(_MAX_PIPELINE_BYTES + 1)
+                    if len(data) > _MAX_PIPELINE_BYTES:
+                        refusal = f"is larger than {_MAX_PIPELINE_BYTES} bytes"
+                    else:
+                        content = data.decode("utf-8", errors="replace")
+            except OSError as e:
+                refusal = f"could not be read ({e.strerror or e})"
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+    if refusal is not None:
+        _read_refusals[key] = (path, refusal)
+    _read_cache[key] = content
+    return content
+
+
+def _pipeline_candidates(repo: Path):
+    base = repo / ".github" / "workflows"
+    if base.is_dir():
+        for pat in ("*.yml", "*.yaml"):
+            yield from sorted(base.glob(pat))
+    for name in ("Jenkinsfile", ".gitlab-ci.yml", ".gitlab-ci.yaml"):
+        yield repo / name
+
 
 def find_pipeline_files(repo: Path) -> list[Path]:
-    found = []
-    for subdir, pat in [(".github/workflows", "*.yml"), (".github/workflows", "*.yaml")]:
-        base = repo / subdir
-        if base.exists():
-            found.extend(base.glob(pat))
-    for name in ("Jenkinsfile", ".gitlab-ci.yml", ".gitlab-ci.yaml"):
-        p = repo / name
-        if p.exists():
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for p in _pipeline_candidates(repo):
+        if p in seen:
+            continue
+        try:
+            p.lstat()  # existence without following a symlink
+        except OSError:
+            continue
+        if _is_safe_pipeline_path(p, repo):
+            seen.add(p)
             found.append(p)
     return found
+
+
+def _refused_pipeline_files(repo: Path) -> list[tuple[str, str]]:
+    """(relative path, reason) for every candidate that was not analyzed."""
+    refused: dict[str, str] = {}
+    for p in _pipeline_candidates(repo):
+        reason = _pipeline_path_refusal(p, repo)
+        if reason:
+            refused[str(p.relative_to(repo))] = reason
+    for path, reason in _read_refusals.values():
+        try:
+            rel = str(path.relative_to(repo))
+        except ValueError:
+            continue
+        refused.setdefault(rel, reason)
+    for path, reason in _parse_refusals.values():
+        try:
+            rel = str(path.relative_to(repo))
+        except ValueError:
+            continue
+        refused.setdefault(rel, reason)
+    return sorted(refused.items())
+
+
+def _findings_from_refused_files(repo: Path) -> list[dict]:
+    out = []
+    for i, (rel, reason) in enumerate(_refused_pipeline_files(repo), 1):
+        f = _finding(
+            f"PW-GAP-{i:03d}", "INFO", "coverage-gap",
+            f"Pipeline file not analyzed: {rel}",
+            f"pipewatch refused to read '{rel}' because it {reason}. "
+            "It was NOT analyzed: treat this as reduced visibility, not a clean result. "
+            "Check the file manually before trusting this run.",
+            rel, f"refused: {reason}",
+        )
+        f["non_scored"] = True
+        out.append(f)
+    return out
 
 
 def _is_pipeline_path(path: str) -> bool:
     p = Path(path)
     if p.name in ("Jenkinsfile", ".gitlab-ci.yml", ".gitlab-ci.yaml"):
         return True
-    return (len(p.parts) >= 3 and p.parts[0] == ".github"
+    # GitHub only reads direct children of .github/workflows -- a nested file
+    # is not a workflow, so discovery and deletion tracking agree on 3 parts.
+    return (len(p.parts) == 3 and p.parts[0] == ".github"
             and p.parts[1] == "workflows" and p.suffix in (".yml", ".yaml"))
+
+
+# ── bounded YAML loading and shape guards ────────────────────────────────────
+
+class _LimitExceeded(yaml.YAMLError):
+    pass
+
+
+class _BoundedSafeLoader(yaml.SafeLoader):
+    """SafeLoader with hard caps on node count, alias count and depth.
+
+    The alias cap is the one that matters: a sub-KB document can define
+    anchors that double at each level, and the *constructed* object graph then
+    expands exponentially when serialized even though the YAML text is tiny.
+    Refusing the document up front is cheaper and safer than bounding every
+    downstream consumer.
+    """
+
+    max_nodes = _MAX_YAML_NODES
+    max_aliases = _MAX_YAML_ALIASES
+    max_depth = _MAX_YAML_DEPTH
+
+    def __init__(self, stream):
+        super().__init__(stream)
+        self._node_count = 0
+        self._alias_count = 0
+        self._depth = 0
+
+    def compose_node(self, parent, index):
+        if self.check_event(AliasEvent):
+            self._alias_count += 1
+            if self._alias_count > self.max_aliases:
+                raise _LimitExceeded("YAML document has too many aliases")
+        self._node_count += 1
+        if self._node_count > self.max_nodes:
+            raise _LimitExceeded("YAML document has too many nodes")
+        self._depth += 1
+        if self._depth > self.max_depth:
+            self._depth -= 1
+            raise _LimitExceeded("YAML document is nested too deeply")
+        try:
+            return super().compose_node(parent, index)
+        finally:
+            self._depth -= 1
+
+
+def _load_yaml(content) -> object:
+    """Bounded YAML load. Raises yaml.YAMLError for malformed, oversized or
+    hostile documents (including RecursionError from deeply nested input)."""
+    if not isinstance(content, str):
+        return None
+    try:
+        return yaml.load(content, Loader=_BoundedSafeLoader)
+    except RecursionError as e:
+        raise yaml.YAMLError("YAML document is nested too deeply") from e
+
+
+class _TooComplex(Exception):
+    pass
+
+
+def _key_text(key) -> str:
+    """Full, type-tagged mapping key for canonical hashing.
+
+    Never truncated: two steps differing only in a key's tail must hash
+    differently. Type-tagged so YAML `1:` and `'1':` stay distinct.
+    """
+    if isinstance(key, str):
+        return "s:" + key
+    if isinstance(key, bool):
+        return f"b:{key}"
+    if isinstance(key, (int, float)):
+        return f"n:{key}"
+    if key is None:
+        return "null"
+    return f"{type(key).__name__}:" + repr(key)[:1000]
+
+
+def _canonical(obj, *, max_depth: int = _MAX_CANON_DEPTH,
+               max_nodes: int = _MAX_CANON_NODES):
+    """Depth- and size-bounded copy of parsed YAML, safe to json.dumps.
+
+    Shared references (YAML aliases) are memoized by object identity and
+    emitted as ``{"$ref": n}`` after their first occurrence, so a sub-KB
+    alias bomb costs O(unique nodes) instead of exponentially expanding.
+    The budget counts unique nodes visited, and is larger than the loader's
+    own node cap, so any document the loader admits is hashed in full.
+    """
+    budget = [max_nodes]
+    seen: dict[int, int] = {}
+
+    def walk(x, depth):
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise _TooComplex()
+        if depth > max_depth:
+            return "<max-depth>"
+        if isinstance(x, (dict, list, tuple)):
+            oid = id(x)
+            if oid in seen:
+                return {"$ref": seen[oid]}
+            seen[oid] = len(seen)
+            if isinstance(x, dict):
+                return {_key_text(k): walk(v, depth + 1) for k, v in x.items()}
+            return [walk(v, depth + 1) for v in x]
+        if isinstance(x, str):
+            if len(x) > _MAX_FIELD_CHARS:
+                # Keep full-value distinction without unbounded output.
+                return f"<str:{hashlib.sha256(x.encode()).hexdigest()}:{len(x)}>"
+            return x
+        if isinstance(x, (int, float, bool)) or x is None:
+            return x
+        return str(x)[:200]
+
+    return walk(obj, 0)
+
+
+def _canonical_json(obj) -> str:
+    try:
+        return json.dumps(_canonical(obj), sort_keys=True, default=str)
+    except (_TooComplex, RecursionError, ValueError):
+        return json.dumps({"__too_complex__": True})
+
+
+def _as_dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value) -> list:
+    return value if isinstance(value, list) else []
+
+
+def _as_str(value) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _iter_jobs(doc):
+    for job_name, job_def in _as_dict(_as_dict(doc).get("jobs")).items():
+        yield str(job_name), _as_dict(job_def)
+
+
+def _iter_steps(job_def):
+    for idx, step in enumerate(_as_list(_as_dict(job_def).get("steps"))):
+        if isinstance(step, dict):
+            yield idx, step
 
 
 # ── git helpers ───────────────────────────────────────────────────────────────
 
+def _die(message: str):
+    """Print a tool-level error (never a finding) and exit with the error code."""
+    print(f"error: {message}", file=sys.stderr)
+    sys.exit(_EXIT_ERROR)
+
+
+def _require_commit_arg(commit: str) -> str:
+    """Internal git boundaries only ever receive a resolved full SHA."""
+    if not isinstance(commit, str) or not _SHA_RE.match(commit):
+        _die(f"refusing to pass {str(commit)[:60]!r} to git: not a full commit SHA")
+    return commit
+
+
 def git_show(repo: Path, commit: str, path: str) -> Optional[str]:
+    _require_commit_arg(commit)
     r = subprocess.run(["git", "show", f"{commit}:{path}"],
-                       cwd=repo, capture_output=True, text=True)
+                       cwd=repo, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
     return r.stdout if r.returncode == 0 else None
 
 
 def git_head(repo: Path) -> str:
-    r = subprocess.run(["git", "rev-parse", "HEAD"],
-                       cwd=repo, capture_output=True, text=True)
+    """Full HEAD commit SHA. A repo with no commits makes `git rev-parse HEAD`
+    print the literal 'HEAD' and exit 128 -- checking only stdout (the old
+    behavior) recorded 'HEAD' as the baseline, which every later scan then
+    diffed against as if it were a commit."""
+    r = subprocess.run(["git", "rev-parse", "--verify", "HEAD^{commit}"],
+                       cwd=repo, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
     sha = r.stdout.strip()
-    if not sha:
-        sys.exit("error: could not determine HEAD commit")
+    if r.returncode != 0 or not _SHA_RE.match(sha):
+        _die("could not determine HEAD commit (unborn branch or not a git repository)")
     return sha
 
 
 def git_deleted_pipeline_files(repo: Path, commit: str) -> list[str]:
+    """Deleted pipeline paths since `commit`, parsed NUL-separated (-z) so a
+    filename containing a newline survives git's quoting intact."""
+    _require_commit_arg(commit)
     r = subprocess.run(
-        ["git", "diff", "--name-status", commit, "HEAD", "--diff-filter=D"],
-        cwd=repo, capture_output=True, text=True)
-    return [line.split("\t", 1)[1] for line in r.stdout.splitlines()
-            if "\t" in line and _is_pipeline_path(line.split("\t", 1)[1])]
+        ["git", "diff", "--name-status", "-z", "--diff-filter=D", commit, "HEAD", "--"],
+        cwd=repo, capture_output=True, text=True,
+        encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        return []
+    fields = r.stdout.split("\0")
+    out: list[str] = []
+    i = 0
+    while i < len(fields) and fields[i]:
+        status = fields[i]
+        if status[:1] in ("R", "C"):
+            if i + 2 >= len(fields):
+                break
+            path, i = fields[i + 2], i + 3
+        else:
+            if i + 1 >= len(fields):
+                break
+            path, i = fields[i + 1], i + 2
+        if status.startswith("D") and _is_pipeline_path(path):
+            out.append(path)
+    return out
 
 
 # ── differ ────────────────────────────────────────────────────────────────────
@@ -160,9 +556,10 @@ def _yaml_parse_failed(fpath: Path, content: str) -> bool:
     if fpath.name == "Jenkinsfile":
         return False
     try:
-        yaml.safe_load(content)
+        _load_yaml(content)
         return False
-    except yaml.YAMLError:
+    except yaml.YAMLError as e:
+        _record_parse_refusal(fpath, e)
         return True
 
 
@@ -170,7 +567,9 @@ def diff_pipeline_files(repo: Path, baseline: str) -> list[FileDiff]:
     results = []
     for fpath in find_pipeline_files(repo):
         rel = str(fpath.relative_to(repo))
-        current = fpath.read_text(encoding="utf-8", errors="replace")
+        current = _read_pipeline_file(fpath, repo)
+        if current is None:
+            continue
         base = git_show(repo, baseline, rel)
         parse_failed = _yaml_parse_failed(fpath, current)
         if base is None:
@@ -192,60 +591,91 @@ def diff_pipeline_files(repo: Path, baseline: str) -> list[FileDiff]:
 
 def hash_step(step: dict) -> str:
     """Hash the security-relevant fields of a GitHub Actions step."""
-    canon = json.dumps({k: step[k] for k in _STEP_FIELDS if k in step}, sort_keys=True)
+    step = _as_dict(step)
+    canon = _canonical_json({k: step[k] for k in _STEP_FIELDS if k in step})
     return hashlib.sha256(canon.encode()).hexdigest()[:16]
 
 
 def _hash_content(content) -> str:
     """Hash arbitrary content (for GitLab CI / Jenkinsfile where field names vary)."""
-    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()[:16]
+    return hashlib.sha256(_canonical_json(content).encode()).hexdigest()[:16]
 
 
-def _fingerprints(content: str) -> dict[tuple[str, int], tuple[Optional[str], str]]:
-    """GitHub Actions: {(job, step_index): (step_name, fingerprint)}"""
+@dataclass
+class _StepFp:
+    """One step's fingerprint under a stable identity key.
+
+    `index` is the step's position in this version of the file, carried so
+    the finding can still point at step[n] even though the identity key is
+    not index-based.
+    """
+    name: Optional[str]
+    fingerprint: str
+    index: int
+
+
+def _step_label(step: dict) -> str:
+    """Stable-ish human identity for a step: name, then uses, then run line."""
+    name = _as_str(step.get("name")).strip()
+    if name:
+        return name[:200]
+    uses = _as_str(step.get("uses")).strip()
+    if uses:
+        return uses[:200]
+    run = _as_str(step.get("run"))
+    first = next((ln.strip() for ln in run.splitlines() if ln.strip()), "")
+    return first[:200]
+
+
+def _identity_key(job: str, label: str, idx: int, seen: dict) -> tuple:
+    """Key by identity, not position, so inserting a step does not shift every
+    later step's fingerprint. Duplicate labels get an occurrence counter."""
+    base = (job, label or f"#{idx}")
+    occurrence = seen.get(base, 0)
+    seen[base] = occurrence + 1
+    return (*base, occurrence)
+
+
+def _fingerprints(content: str) -> dict[tuple, _StepFp]:
+    """GitHub Actions: keyed by (job, step identity, occurrence)."""
     try:
-        doc = yaml.safe_load(content)
+        doc = _load_yaml(content)
     except yaml.YAMLError:
         return {}
-    if not isinstance(doc, dict):
-        return {}
-    out = {}
-    for job, job_def in (doc.get("jobs") or {}).items():
-        if not isinstance(job_def, dict):
-            continue
-        for idx, step in enumerate(job_def.get("steps") or []):
-            if isinstance(step, dict):
-                out[(str(job), idx)] = (step.get("name"), hash_step(step))
+    out: dict[tuple, _StepFp] = {}
+    seen: dict[tuple, int] = {}
+    for job, job_def in _iter_jobs(doc):
+        for idx, step in _iter_steps(job_def):
+            key = _identity_key(job, _step_label(step), idx, seen)
+            out[key] = _StepFp(
+                _as_str(step.get("name")) or None, hash_step(step), idx)
     return out
 
 
-def _fingerprints_gitlab(content: str) -> dict[tuple[str, int], tuple[Optional[str], str]]:
+def _fingerprints_gitlab(content: str) -> dict[tuple, _StepFp]:
     """GitLab CI: top-level jobs, fingerprint before_script/script/after_script blocks."""
     try:
-        doc = yaml.safe_load(content)
+        doc = _load_yaml(content)
     except yaml.YAMLError:
         return {}
-    if not isinstance(doc, dict):
-        return {}
-    out = {}
-    for job_name, job_def in doc.items():
+    out: dict[tuple, _StepFp] = {}
+    for job_name, job_def in _as_dict(doc).items():
+        job_name = str(job_name)
         if job_name.startswith(".") or job_name in _GITLAB_RESERVED:
             continue
-        if not isinstance(job_def, dict):
-            continue
+        job_def = _as_dict(job_def)
         for idx, block_name in enumerate(("before_script", "script", "after_script")):
             if block_name in job_def:
-                out[(str(job_name), idx)] = (
-                    block_name,
-                    _hash_content(job_def[block_name]),
-                )
+                out[(job_name, block_name, 0)] = _StepFp(
+                    block_name, _hash_content(job_def[block_name]), idx)
     return out
 
 
-def _fingerprints_jenkinsfile(content: str) -> dict[tuple[str, int], tuple[Optional[str], str]]:
+def _fingerprints_jenkinsfile(content: str) -> dict[tuple, _StepFp]:
     """Jenkinsfile: best-effort regex extraction of stage/sh/bat blocks."""
-    out = {}
+    out: dict[tuple, _StepFp] = {}
     stages = list(_JENKINS_STAGE.finditer(content))
+    seen: dict[str, int] = {}
     for i, stage_match in enumerate(stages):
         stage_name = stage_match.group(1)
         start = stage_match.start()
@@ -255,7 +685,10 @@ def _fingerprints_jenkinsfile(content: str) -> dict[tuple[str, int], tuple[Optio
         for m in _JENKINS_SH.finditer(chunk):
             cmd = next((g for g in m.groups() if g is not None), "")
             commands.append(cmd.strip())
-        out[(stage_name, 0)] = (stage_name, _hash_content({"run": commands, "stage": stage_name}))
+        occurrence = seen.get(stage_name, 0)
+        seen[stage_name] = occurrence + 1
+        out[(stage_name, "stage", occurrence)] = _StepFp(
+            stage_name, _hash_content({"run": commands, "stage": stage_name}), 0)
     return out
 
 
@@ -269,29 +702,31 @@ class StepChange:
     current_fp: Optional[str]
     status: str
     step_preview: Optional[str] = None  # human-readable hint: uses/run first line/name
-    parse_failed: bool = False  # True if THIS "removed" reading is an artifact
-    # of the current file failing to parse (cur_doc == {}), not a real edit.
-    # Only meaningful when status == "removed" — see diff_fingerprints.
+    parse_failed: bool = False
+    # True if THIS "removed" reading is an artifact of the current file failing
+    # to parse (cur_doc == {}), not a real edit. Only meaningful when
+    # status == "removed" — see diff_fingerprints.
 
 
 def _preview_step(step: dict) -> str:
     """Return a one-line description of a GitHub Actions step."""
     if not isinstance(step, dict):
         return ""
-    if "uses" in step:
-        return f"uses={step['uses']}"
-    if "run" in step:
-        first = next((ln.strip() for ln in str(step["run"]).splitlines() if ln.strip()), "")
+    uses = step.get("uses")
+    if uses is not None:
+        return f"uses={uses}"
+    run = step.get("run")
+    if run is not None:
+        first = next((ln.strip() for ln in str(run).splitlines() if ln.strip()), "")
         return f"run={(first[:80] + '…') if len(first) > 80 else first}"
-    if "name" in step:
+    if step.get("name") is not None:
         return f"name={step['name']}"
     return ""
 
 
-def _preview_gitlab_block(doc: dict, job: str, block_idx: int) -> str:
+def _preview_gitlab_block(doc: dict, job: str, block_name: str) -> str:
     """Return first command from a GitLab before_script/script/after_script block."""
-    block_name = ("before_script", "script", "after_script")[block_idx]
-    job_def = doc.get(job, {})
+    job_def = _as_dict(doc).get(job)
     if not isinstance(job_def, dict):
         return ""
     cmds = job_def.get(block_name, [])
@@ -318,7 +753,7 @@ def _preview_jenkins_stage(content: str, stage_name: str) -> str:
     return ""
 
 
-def _fps_for_file(fpath: Path, rel: str, content: str) -> dict:
+def _fps_for_file(fpath: Path, rel: str, content: str) -> dict[tuple, _StepFp]:
     if fpath.name == "Jenkinsfile":
         return _fingerprints_jenkinsfile(content)
     if fpath.name in (".gitlab-ci.yml", ".gitlab-ci.yaml"):
@@ -330,7 +765,9 @@ def diff_fingerprints(repo: Path, baseline: str) -> list[StepChange]:
     changes = []
     for fpath in find_pipeline_files(repo):
         rel = str(fpath.relative_to(repo))
-        current_content = fpath.read_text(encoding="utf-8", errors="replace")
+        current_content = _read_pipeline_file(fpath, repo)
+        if current_content is None:
+            continue
         base_content = git_show(repo, baseline, rel)
         cur = _fps_for_file(fpath, rel, current_content)
         bas = _fps_for_file(fpath, rel, base_content) if base_content else {}
@@ -339,34 +776,43 @@ def diff_fingerprints(repo: Path, baseline: str) -> list[StepChange]:
         is_gitlab = fpath.name in (".gitlab-ci.yml", ".gitlab-ci.yaml")
 
         try:
-            cur_doc = {} if is_jenkins else (yaml.safe_load(current_content) or {})
+            cur_doc = {} if is_jenkins else _as_dict(_load_yaml(current_content))
             cur_parse_failed = False
-        except yaml.YAMLError:
+        except yaml.YAMLError as e:
+            if not is_jenkins:
+                _record_parse_refusal(fpath, e)
             cur_doc = {}
             cur_parse_failed = not is_jenkins
+        try:
+            bas_doc = {} if is_jenkins or not base_content else _as_dict(_load_yaml(base_content))
+        except yaml.YAMLError:
+            bas_doc = {}
 
-        def _get_preview(job_name: str, step_idx: int) -> str:
+        def _get_preview(key: tuple, step_idx: int, from_baseline: bool) -> str:
+            job_name = key[0]
             if is_jenkins:
                 return _preview_jenkins_stage(current_content, job_name)
+            doc = bas_doc if from_baseline else cur_doc
             if is_gitlab:
-                return _preview_gitlab_block(cur_doc, job_name, step_idx)
-            steps = (cur_doc.get("jobs") or {}).get(job_name, {}).get("steps") or []
-            step = steps[step_idx] if isinstance(steps, list) and step_idx < len(steps) else {}
+                return _preview_gitlab_block(doc, job_name, key[1])
+            steps = _as_list(_as_dict(_as_dict(doc.get("jobs")).get(job_name)).get("steps"))
+            step = steps[step_idx] if step_idx < len(steps) else {}
             return _preview_step(step)
 
-        for key in sorted(set(cur) | set(bas)):
+        for key in sorted(set(cur) | set(bas), key=str):
             c, b = cur.get(key), bas.get(key)
-            job_name, step_idx = key
-            preview = _get_preview(job_name, step_idx)
+            job_name = key[0]
+            step_idx = c.index if c else (b.index if b else 0)
+            preview = _get_preview(key, step_idx, from_baseline=c is None)
             if b is None:
-                changes.append(StepChange(rel, job_name, step_idx, c[0] if c else None,
-                                          None, c[1] if c else None, "added", preview))
+                changes.append(StepChange(rel, job_name, step_idx, c.name if c else None,
+                                          None, c.fingerprint if c else None, "added", preview))
             elif c is None:
-                changes.append(StepChange(rel, job_name, step_idx, b[0], b[1], None,
+                changes.append(StepChange(rel, job_name, step_idx, b.name, b.fingerprint, None,
                                           "removed", preview, parse_failed=cur_parse_failed))
-            elif c[1] != b[1]:
-                changes.append(StepChange(rel, job_name, step_idx, c[0], b[1], c[1],
-                                          "modified", preview))
+            elif c.fingerprint != b.fingerprint:
+                changes.append(StepChange(rel, job_name, step_idx, c.name, b.fingerprint,
+                                          c.fingerprint, "modified", preview))
     return changes
 
 
@@ -375,35 +821,41 @@ def diff_fingerprints(repo: Path, baseline: str) -> list[StepChange]:
 def _load_workflow_docs(repo: Path) -> dict[str, dict]:
     """Load all GitHub Actions workflow files → {rel_path: parsed_doc}
 
-    Both glob patterns are collected before iterating so that a file with an
-    unusual double extension (if it ever appeared) would simply overwrite its
-    first entry — the last parse wins, which is fine for our purposes.
-    A file can only match one extension pattern, so duplicates cannot arise in
-    practice; the combined list is safe to iterate without a duplicate guard.
+    Uses the same safe, capped, one-read-per-run file path as every other
+    detector, and the same bounded YAML loader. Unparseable or hostile files
+    are skipped here (other detectors surface them as parse-failure findings).
     """
     docs = {}
-    wf_dir = repo / ".github" / "workflows"
-    if not wf_dir.exists():
-        return docs
-    for fpath in list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml")):
+    for fpath in find_pipeline_files(repo):
         rel = str(fpath.relative_to(repo))
-        try:
-            doc = yaml.safe_load(fpath.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(doc, dict):
-                docs[rel] = doc
-        except (yaml.YAMLError, OSError):
+        p = Path(rel)
+        if not (len(p.parts) == 3 and p.parts[0] == ".github" and p.parts[1] == "workflows"
+                and p.suffix in (".yml", ".yaml")):
             continue
+        content = _read_pipeline_file(fpath, repo)
+        if content is None:
+            continue
+        try:
+            doc = _load_yaml(content)
+        except yaml.YAMLError as e:
+            _record_parse_refusal(fpath, e)
+            continue
+        if isinstance(doc, dict):
+            docs[rel] = doc
     return docs
 
 
-def _get_triggers(doc: dict) -> dict:
+def _get_triggers(doc) -> dict:
     """Parse `on:` block — PyYAML parses the bare `on` key as boolean True."""
-    on = doc.get("on") or doc.get(True) or {}
+    doc = _as_dict(doc)
+    on = doc.get("on")
+    if on is None:
+        on = doc.get(True)
     if isinstance(on, str):
         return {on: {}}
     if isinstance(on, list):
-        return {t: {} for t in on}
-    return on if isinstance(on, dict) else {}
+        return {t: {} for t in on if isinstance(t, str)}
+    return _as_dict(on)
 
 
 def _check_pr_target_misuse(docs: dict[str, dict]) -> list[dict]:
@@ -415,15 +867,12 @@ def _check_pr_target_misuse(docs: dict[str, dict]) -> list[dict]:
     for path, doc in docs.items():
         if "pull_request_target" not in _get_triggers(doc):
             continue
-        for job_name, job_def in (doc.get("jobs") or {}).items():
-            if not isinstance(job_def, dict):
-                continue
-            for idx, step in enumerate(job_def.get("steps") or []):
-                if not isinstance(step, dict):
+        for job_name, job_def in _iter_jobs(doc):
+            for idx, step in _iter_steps(job_def):
+                uses = _as_str(step.get("uses"))
+                if not checkout_re.match(uses):
                     continue
-                if not checkout_re.match(step.get("uses", "")):
-                    continue
-                with_block = json.dumps(step.get("with") or {})
+                with_block = _canonical_json(step.get("with") or {})
                 if pr_head_re.search(with_block):
                     findings.append(_finding(
                         f"PW-PRT-{len(findings)+1:03d}", "HIGH",
@@ -433,49 +882,154 @@ def _check_pr_target_misuse(docs: dict[str, dict]) -> list[dict]:
                         "Checking out and executing PR head code hands arbitrary code execution to "
                         "the PR author — this is the pattern behind numerous CI poisoning attacks.",
                         f"{path}::{job_name}::step[{idx}]",
-                        f"uses={step.get('uses')}  with={with_block[:120]}",
+                        f"uses={uses}  with={with_block[:120]}",
                     ))
     return findings
 
 
+def _context_at(expr: str, prefix: str) -> Optional[str]:
+    """The context token starting at `prefix` (extended past a trailing dot)."""
+    i = expr.find(prefix)
+    if i < 0:
+        return None
+    end = i + len(prefix)
+    if prefix.endswith("."):
+        while end < len(expr) and (expr[end].isalnum() or expr[end] in "_-"):
+            end += 1
+    return expr[i:end]
+
+
+def _commit_contexts(expr: str) -> list[str]:
+    out = []
+    start = 0
+    while True:
+        i = expr.find(_COMMIT_CTX_PREFIX, start)
+        if i < 0:
+            return out
+        close = expr.find("]", i)
+        if close < 0:
+            return out
+        for suffix in _COMMIT_CTX_SUFFIXES:
+            if expr.startswith(suffix, close):
+                out.append(expr[i:close + len(suffix)])
+                break
+        start = close + 1
+
+
+def _dangerous_contexts(text: str) -> list[str]:
+    """Linear-time scan for user-controlled contexts inside ``${{ ... }}``.
+
+    One pass over the text: find ``${{``, find the closing ``}}``, then do
+    plain substring checks on the expression. No backtracking ambiguity, so a
+    hostile scalar of ``${{a`` repeated cannot amplify into quadratic time.
+    """
+    if not isinstance(text, str) or not text:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def add(ctx: Optional[str]) -> None:
+        if ctx and ctx not in seen:
+            seen.add(ctx)
+            found.append(ctx)
+
+    i, n = 0, len(text)
+    while i < n:
+        start = text.find("${{", i)
+        if start < 0:
+            break
+        end = text.find("}}", start + 3)
+        if end < 0:
+            break  # unclosed expression: nothing valid follows it
+        expr = text[start + 3:end]
+        expr_l = expr.lower()
+        for prefix in _DANGEROUS_PREFIXES:
+            add(_context_at(expr_l, prefix))
+        for ctx in _commit_contexts(expr_l):
+            add(ctx)
+        i = end + 2
+    return found
+
+
+def _tainted_env(env) -> dict[str, str]:
+    """Map env var name -> dangerous context it is assigned from.
+
+    Handles workflow-, job- and step-level env alike (callers merge scopes in
+    precedence order) and propagates taint through expression indirection:
+    `B: ${{ env.A }}` is tainted when A is. Propagation is a BFS over the
+    reference graph, not repeated rescans, so a hostile env block stays linear.
+    """
+    items = {str(k): v for k, v in _as_dict(env).items() if isinstance(v, str)}
+    tainted: dict[str, str] = {}
+    for var, val in items.items():
+        ctx = _dangerous_contexts(val)
+        if ctx:
+            tainted[var] = ctx[0]
+    if not tainted:
+        return tainted
+    dependents: dict[str, list[str]] = {}
+    for var, val in items.items():
+        if "env." not in val:
+            continue
+        for dep in re.findall(r"env\.([A-Za-z0-9_]+)", val):
+            dependents.setdefault(dep, []).append(var)
+    queue = list(tainted)
+    while queue:
+        src = queue.pop()
+        for var in dependents.get(src, []):
+            if var not in tainted:
+                tainted[var] = tainted[src]
+                queue.append(var)
+    return tainted
+
+
 def _check_script_injection(docs: dict[str, dict]) -> list[dict]:
-    """Flag run: blocks and env: blocks that route untrusted user-controlled context values
-    into shell commands.  The env: vector is classic: set an env var from a user-controlled
-    context value, then expand $VAR inside the run: block — no ${{ }} in the run: block
-    itself, but still fully attacker-controlled.
+    """Flag env scopes and run: blocks that route untrusted user-controlled
+    context values into shell commands.
+
+    The env vector is classic: set an env var from a user-controlled context
+    value, then expand $VAR inside a run: block — no ${{ }} in the run block
+    itself, but still fully attacker-controlled. Workflow-, job- and step-level
+    env scopes are merged in GitHub's precedence order; a tainted workflow/job
+    env is reported once per job (it is exported to every step), a tainted
+    step env or direct interpolation once per step.
     """
     findings = []
     for path, doc in docs.items():
-        for job_name, job_def in (doc.get("jobs") or {}).items():
-            if not isinstance(job_def, dict):
-                continue
-            for idx, step in enumerate(job_def.get("steps") or []):
-                if not isinstance(step, dict):
-                    continue
-
-                # Check run: block for direct context interpolation.
-                run_matches: list = []
-                if "run" in step:
-                    run_matches = _DANGEROUS_CTX.findall(str(step["run"]))
-
-                # Check env: block — user-controlled value bound to an env var
-                # that the run: block may then expand via $VAR / %VAR%.
-                env_matches: list = []
-                env_block = step.get("env")
-                if isinstance(env_block, dict):
-                    env_matches = _DANGEROUS_CTX.findall(json.dumps(env_block))
-
-                all_matches = run_matches + env_matches
-                if not all_matches:
-                    continue
-
-                sources = sorted(set(
-                    m[0] if isinstance(m, tuple) else m for m in all_matches
+        workflow_env = _as_dict(doc.get("env"))
+        for job_name, job_def in _iter_jobs(doc):
+            job_env = {**workflow_env, **_as_dict(job_def.get("env"))}
+            job_taint = _tainted_env(job_env)
+            if job_taint:
+                findings.append(_finding(
+                    f"PW-INJ-{len(findings)+1:03d}", "HIGH",
+                    "script-injection",
+                    f"Script injection risk via job-level env: {path}::{job_name}",
+                    "A workflow- or job-level env: variable is set from a user-controlled "
+                    "context value and is exported to every step in this job. Any run: block "
+                    "that expands it (or passes it to a shell) is injectable. "
+                    "Injection vector: env:",
+                    f"{path}::{job_name}",
+                    f"dangerous env: {sorted(job_taint)}  sources: {sorted(set(job_taint.values()))}",
                 ))
+            for idx, step in _iter_steps(job_def):
+                run = _as_str(step.get("run"))
+
+                # Direct context interpolation inside run:.
+                run_matches = _dangerous_contexts(run)
+
+                # A tainted step-level env assignment is itself the risk: the
+                # value is handed to this step's shell.
+                own_taint = _tainted_env(step.get("env"))
+
+                if not run_matches and not own_taint:
+                    continue
+
+                sources = sorted(set(run_matches) | set(own_taint.values()))
                 vectors = []
                 if run_matches:
                     vectors.append("run:")
-                if env_matches:
+                if own_taint:
                     vectors.append("env: (routed to shell via environment variable)")
 
                 findings.append(_finding(
@@ -518,9 +1072,19 @@ def _check_permissions(docs: dict[str, dict]) -> list[dict]:
                 "Scope permissions to the minimum each job actually needs.",
                 path,
             ))
-        for job_name, job_def in (doc.get("jobs") or {}).items():
-            if not isinstance(job_def, dict):
-                continue
+        elif isinstance(top_perms, dict):
+            write_scopes = sorted(k for k, v in top_perms.items() if v in ("write", "admin"))
+            if write_scopes:
+                findings.append(_finding(
+                    f"PW-PERM-{len(findings)+1:03d}", "HIGH",
+                    "permission-misconfig",
+                    f"Workflow has write-scoped permissions: {path}",
+                    f"Top-level permissions grant write access to: {write_scopes}. "
+                    "Declare the minimum each job actually needs, preferably scoped per job.",
+                    path,
+                    f"write scopes: {write_scopes}",
+                ))
+        for job_name, job_def in _iter_jobs(doc):
             job_perms = job_def.get("permissions")
             if job_perms == "write-all":
                 findings.append(_finding(
@@ -560,9 +1124,7 @@ def _check_self_hosted(docs: dict[str, dict]) -> list[dict]:
 
     findings = []
     for path, doc in docs.items():
-        for job_name, job_def in (doc.get("jobs") or {}).items():
-            if not isinstance(job_def, dict):
-                continue
+        for job_name, job_def in _iter_jobs(doc):
             runs_on = job_def.get("runs-on", "")
             is_self_hosted = False
             if isinstance(runs_on, list):
@@ -599,7 +1161,7 @@ def _check_workflow_run_chains(docs: dict[str, dict]) -> list[dict]:
     name_to_triggers: dict[str, set[str]] = {}
     for path, doc in docs.items():
         triggers = set(_get_triggers(doc).keys())
-        name = doc.get("name") or Path(path).stem
+        name = _as_str(doc.get("name")) or Path(path).stem
         name_to_triggers[name] = triggers
         name_to_triggers[path] = triggers  # also index by path
 
@@ -607,8 +1169,12 @@ def _check_workflow_run_chains(docs: dict[str, dict]) -> list[dict]:
         triggers = _get_triggers(doc)
         if "workflow_run" not in triggers:
             continue
-        wr_config = triggers.get("workflow_run") or {}
-        triggered_by = wr_config.get("workflows", []) if isinstance(wr_config, dict) else []
+        wr_config = triggers.get("workflow_run")
+        raw_workflows = wr_config.get("workflows", []) if isinstance(wr_config, dict) else []
+        if isinstance(raw_workflows, str):
+            triggered_by = [raw_workflows]
+        else:
+            triggered_by = [w for w in _as_list(raw_workflows) if isinstance(w, str)]
 
         def _perms_has_write(perms) -> bool:
             return (
@@ -623,9 +1189,7 @@ def _check_workflow_run_chains(docs: dict[str, dict]) -> list[dict]:
         # Collect job names that have write access — either inherited from a
         # write-permissioned top-level block or explicitly set at the job level.
         write_jobs: list[str] = []
-        for job_name, job_def in (doc.get("jobs") or {}).items():
-            if not isinstance(job_def, dict):
-                continue
+        for job_name, job_def in _iter_jobs(doc):
             job_perms = job_def.get("permissions")
             if job_perms is None:
                 # Inherits top-level — flagged if top-level is write
@@ -634,7 +1198,7 @@ def _check_workflow_run_chains(docs: dict[str, dict]) -> list[dict]:
             elif _perms_has_write(job_perms):
                 write_jobs.append(job_name)
 
-        has_write = bool(write_jobs) or (workflow_has_write and not doc.get("jobs"))
+        has_write = bool(write_jobs) or (workflow_has_write and not _as_dict(doc.get("jobs")))
 
         for source_name in triggered_by:
             source_triggers = name_to_triggers.get(source_name, set())
@@ -642,7 +1206,7 @@ def _check_workflow_run_chains(docs: dict[str, dict]) -> list[dict]:
             if unsafe and has_write:
                 findings.append(_finding(
                     f"PW-CHAIN-{len(findings)+1:03d}", "HIGH",
-                    "workflow_run_chain",
+                    "workflow-chain",
                     f"Unsafe workflow_run chain: {path}",
                     f"'{path}' runs on workflow_run triggered by '{source_name}', "
                     f"which responds to {sorted(unsafe)}. "
@@ -684,31 +1248,52 @@ def _is_sha_pinned(ref: str) -> bool:
     return bool(_SHA_RE.match(pin))
 
 
+def _is_oci_digest_pinned(ref: str) -> bool:
+    """docker://image@sha256:<64 hex> is an immutable OCI digest pin."""
+    _, _, digest = ref.rpartition("@")
+    return digest.lower().startswith("sha256:") and bool(_SHA_RE.match(digest[7:]))
+
+
 def audit_pinning(repo: Path) -> list[PinningFinding]:
     findings = []
     for fpath in find_pipeline_files(repo):
         if fpath.suffix not in (".yml", ".yaml"):
             continue
         rel = str(fpath.relative_to(repo))
+        content = _read_pipeline_file(fpath, repo)
+        if content is None:
+            continue
         try:
-            doc = yaml.safe_load(fpath.read_text(encoding="utf-8", errors="replace"))
-        except (yaml.YAMLError, OSError):
+            doc = _load_yaml(content)
+        except yaml.YAMLError as e:
+            _record_parse_refusal(fpath, e)
             continue
-        if not isinstance(doc, dict):
-            continue
-        for job, job_def in (doc.get("jobs") or {}).items():
-            if not isinstance(job_def, dict):
-                continue
-            for idx, step in enumerate(job_def.get("steps") or []):
-                if not isinstance(step, dict) or "uses" not in step:
+        for job, job_def in _iter_jobs(doc):
+            for idx, step in _iter_steps(job_def):
+                if "uses" not in step:
                     continue
-                ref: str = step["uses"]
-                if ref.startswith("./") or ("@" in ref and _is_sha_pinned(ref)):
+                ref = _as_str(step.get("uses"))
+                if not ref or ref.startswith("./"):
+                    continue
+                if ref.startswith("docker://"):
+                    # OCI image reference: a digest is the immutable pin; a
+                    # tag is mutable. Never suggest a GitHub-style SHA here.
+                    if _is_oci_digest_pinned(ref):
+                        continue
+                    image = ref[len("docker://"):].split("@")[0]
+                    findings.append(PinningFinding(
+                        rel, job, idx, _as_str(step.get("name")) or None, ref,
+                        f"uses: docker://{image}@sha256:<digest>  # pin the OCI image digest",
+                    ))
+                    continue
+                if "@" in ref and _is_sha_pinned(ref):
                     continue
                 action = ref.split("@")[0] if "@" in ref else ref
+                if not _GITHUB_ACTION_RE.match(action):
+                    continue  # not a GitHub-hosted action ref
                 tag = ref.split("@")[1] if "@" in ref else "unversioned"
                 findings.append(PinningFinding(
-                    rel, str(job), idx, step.get("name"), ref,
+                    rel, job, idx, _as_str(step.get("name")) or None, ref,
                     f"uses: {action}@<sha>  # {tag}\n"
                     f"  https://github.com/{action}/commits",
                 ))
@@ -722,6 +1307,7 @@ class EnvSnapshot:
     timestamp: str
     environment: dict[str, str]
     tool_versions: dict[str, Optional[str]]
+    salt: Optional[str] = None
 
 
 @dataclass
@@ -732,10 +1318,12 @@ class EnvDiff:
     new_tools: list[str] = field(default_factory=list)
     removed_tools: list[str] = field(default_factory=list)
     changed_tool_versions: dict[str, tuple[Optional[str], Optional[str]]] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
 
     def is_empty(self) -> bool:
         return not any([self.new_vars, self.removed_vars, self.changed_vars,
-                        self.new_tools, self.removed_tools, self.changed_tool_versions])
+                        self.new_tools, self.removed_tools, self.changed_tool_versions,
+                        self.warnings])
 
 
 def _tool_version(tool: str) -> Optional[str]:
@@ -748,36 +1336,167 @@ def _tool_version(tool: str) -> Optional[str]:
         return "(present — version unavailable)"
 
 
-def capture_snapshot() -> EnvSnapshot:
+def _redact_url_userinfo(value: str) -> str:
+    """scheme://user:password@host -> scheme://***@host."""
+    return _URL_USERINFO_RE.sub(r"\1***@", value)
+
+
+def _snapshot_salt(existing: Optional[Path] = None) -> str:
+    """Stable salt for snapshot fingerprints.
+
+    Derived from PIPEWATCH_HMAC_KEY when set (deterministic and secret);
+    otherwise a random salt persisted inside the existing snapshot at
+    `existing`, or a fresh one when there is none. Reusing the previous
+    file's salt is what makes the same value match across runs.
+    """
+    key = os.environ.get("PIPEWATCH_HMAC_KEY")
+    if key:
+        return _hmac_mod.new(key.encode(), b"pipewatch-snapshot-salt",
+                             hashlib.sha256).hexdigest()
+    if existing is not None and existing.exists():
+        try:
+            data = json.loads(existing.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = None
+        salt = data.get("fingerprint_salt") if isinstance(data, dict) else None
+        if isinstance(salt, str) and re.fullmatch(r"[0-9a-f]{16,64}", salt):
+            return salt
+    return os.urandom(16).hex()
+
+
+def _snapshot_env_value(name: str, value: str, salt: str = "") -> str:
+    """What actually gets persisted for one env var.
+
+    - URL userinfo is stripped first, so a DATABASE_URL password is never
+      part of any stored fingerprint.
+    - Allowlisted structural vars (PATH, LANG, ...) keep their text.
+    - Everything else becomes a salted fingerprint: a changed value changes
+      the fingerprint (drift is detectable) while the value itself is not
+      recoverable in clear. The salt is HMAC-derived when PIPEWATCH_HMAC_KEY
+      is set, otherwise persisted in the snapshot file and reused.
+
+    Fingerprints are change detectors, not a secret vault: with a public
+    salt a low-entropy secret could still be guessed offline.
+    """
+    redacted = _redact_url_userinfo(value)
+    if _SAFE_ENV_VAR_RE.match(name):
+        return redacted[:500]
+    digest = _hmac_mod.new(
+        salt.encode(),
+        b"pipewatch-snapshot\0" + name.encode() + b"\0" + redacted.encode(),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+    return f"<sha256:{digest}>"
+
+
+_STORED_ENV_MARKER_RE = re.compile(
+    r"^<sha256:[0-9a-f]{8,64}>$|^<redacted>$|^<redacted:sha256:[0-9a-f]{8,64}>$")
+
+
+def _display_env_value(name: str, value: str) -> str:
+    """Never render a legacy raw snapshot value in evidence."""
+    if _STORED_ENV_MARKER_RE.match(value):
+        return value
+    return "<redacted>"
+
+
+def _atomic_write_text(path: Path, text: str, mode: int = 0o644) -> None:
+    """Write via a temp file in the same directory, then os.replace().
+
+    A concurrent reader sees either the old file or the complete new one,
+    never a truncated intermediate state.
+    """
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.",
+                              suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1  # fdopen owns it now
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def capture_snapshot(salt: Optional[str] = None) -> EnvSnapshot:
+    if salt is None:
+        salt = _snapshot_salt()
     return EnvSnapshot(
         timestamp=datetime.now(timezone.utc).isoformat(),
         environment={
-            k: v for k, v in os.environ.items()
-            if k not in _IGNORE_VARS and not _CREDENTIAL_VAR_RE.search(k)
+            k: _snapshot_env_value(k, v, salt) for k, v in os.environ.items()
+            if k not in _IGNORE_VARS
         },
         tool_versions={t: _tool_version(t) for t in _TRACKED_TOOLS},
+        salt=salt,
     )
 
 
 def save_snapshot(snap: EnvSnapshot, path: Path) -> None:
-    path.write_text(json.dumps({"timestamp": snap.timestamp,
-                                "environment": snap.environment,
-                                "tool_versions": snap.tool_versions}, indent=2))
+    payload = {"timestamp": snap.timestamp,
+               "environment": snap.environment,
+               "tool_versions": snap.tool_versions}
+    if snap.salt:
+        payload["fingerprint_salt"] = snap.salt
+    # 0600: even fingerprinted, a snapshot is runner state, not public data.
+    _atomic_write_text(path, json.dumps(payload, indent=2), mode=0o600)
 
 
 def load_snapshot(path: Path) -> EnvSnapshot:
-    d = json.loads(path.read_text())
-    return EnvSnapshot(d["timestamp"], d["environment"], d["tool_versions"])
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        _die(f"cannot read snapshot {path}: {e}")
+    if not isinstance(d, dict):
+        _die(f"snapshot {path} is not a JSON object")
+    salt = d.get("fingerprint_salt")
+    return EnvSnapshot(
+        _as_str(d.get("timestamp")),
+        {str(k): str(v) for k, v in _as_dict(d.get("environment")).items()},
+        {str(k): (str(v) if v is not None else None)
+         for k, v in _as_dict(d.get("tool_versions")).items()},
+        salt if isinstance(salt, str) else None,
+    )
+
+
+def _is_fingerprint(value: str) -> bool:
+    """True for a stored fingerprint/redaction marker rather than raw text."""
+    return bool(_STORED_ENV_MARKER_RE.match(value))
 
 
 def diff_snapshots(base: EnvSnapshot, cur: EnvSnapshot) -> EnvDiff:
     diff = EnvDiff()
+    # Fingerprints are only comparable when both snapshots were made with the
+    # same salt. Presence (new/removed) is still meaningful across salts;
+    # value equality is not.
+    salt_mismatch = (base.salt != cur.salt
+                     and (base.salt is not None or cur.salt is not None))
+    skipped = 0
     for k, v in cur.environment.items():
         if k not in base.environment:
             diff.new_vars[k] = v
         elif base.environment[k] != v:
+            if salt_mismatch and (_is_fingerprint(base.environment[k])
+                                  or _is_fingerprint(v)):
+                skipped += 1
+                continue
             diff.changed_vars[k] = (base.environment[k], v)
     diff.removed_vars = [k for k in base.environment if k not in cur.environment]
+    if salt_mismatch:
+        diff.warnings.append(
+            "snapshots were fingerprinted with different salts; fingerprinted "
+            "values cannot be compared (re-run with the same PIPEWATCH_HMAC_KEY "
+            "or reuse the baseline snapshot's salt)")
+    if skipped:
+        diff.warnings.append(
+            f"{skipped} fingerprinted variable(s) not compared because the salts differ")
     for tool in _TRACKED_TOOLS:
         old, new = base.tool_versions.get(tool), cur.tool_versions.get(tool)
         if old is None and new is not None:
@@ -791,28 +1510,55 @@ def diff_snapshots(base: EnvSnapshot, cur: EnvSnapshot) -> EnvDiff:
 
 # ── tamper-evident baseline ───────────────────────────────────────────────────
 
+_BASELINE_HMAC_VERSION = 2
+_BASELINE_V2_DOMAIN = b"pipewatch-baseline-v2\0"
+
+
 def _hmac_sign(commit: str, timestamp: str, key: str) -> str:
-    """Sign commit+timestamp together so replaying an older valid baseline is detected."""
+    """Legacy (v1) signature over commit+timestamp only.
+
+    Kept only to verify existing baselines. It does not cover other fields of
+    the baseline document, which is why v2 exists. It also does not by itself
+    detect replay of an older signed baseline; at use time,
+    _resolve_baseline_commit requires the commit to be an ancestor of HEAD.
+    """
     msg = f"{commit}\n{timestamp}".encode()
     return _hmac_mod.new(key.encode(), msg, hashlib.sha256).hexdigest()
 
 
-def _hmac_verify(commit: str, timestamp: str, signature: str, key: str) -> bool:
-    return _hmac_mod.compare_digest(_hmac_sign(commit, timestamp, key), signature)
+def _baseline_hmac_payload(data: dict) -> bytes:
+    """Canonical bytes of the whole baseline document except its signature.
+
+    Covers commit, timestamp, hmac_version and any field added later: an
+    attacker cannot add, remove or alter a field without invalidating v2.
+    """
+    body = {k: v for k, v in data.items() if k != "hmac"}
+    return json.dumps(body, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode()
+
+
+def _hmac_sign_v2(data: dict, key: str) -> str:
+    return _hmac_mod.new(
+        key.encode(), _BASELINE_V2_DOMAIN + _baseline_hmac_payload(data),
+        hashlib.sha256).hexdigest()
 
 
 def save_baseline(repo: Path, commit: str) -> None:
+    if not _SHA_RE.match(commit):
+        _die(f"refusing to store baseline {commit!r}: not a full commit SHA")
+    commit = commit.lower()
     key = os.environ.get("PIPEWATCH_HMAC_KEY")
     if key:
-        ts = datetime.now(timezone.utc).isoformat()
         data = {
+            "hmac_version": _BASELINE_HMAC_VERSION,
             "commit": commit,
-            "timestamp": ts,
-            "hmac": _hmac_sign(commit, ts, key),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
         }
-        (repo / _BASELINE_FILE).write_text(json.dumps(data) + "\n", encoding="utf-8")
+        data["hmac"] = _hmac_sign_v2(data, key)
+        text = json.dumps(data, sort_keys=True) + "\n"
     else:
-        (repo / _BASELINE_FILE).write_text(commit + "\n", encoding="utf-8")
+        text = commit + "\n"
+    _atomic_write_text(repo / _BASELINE_FILE, text)
 
 
 def load_baseline(repo: Path, override: Optional[str]) -> str:
@@ -820,32 +1566,126 @@ def load_baseline(repo: Path, override: Optional[str]) -> str:
         return override
     bf = repo / _BASELINE_FILE
     if not bf.exists():
-        sys.exit("error: no baseline set. Run `pipewatch baseline` first.")
-    content = bf.read_text().strip()
+        _die("no baseline set. Run `pipewatch baseline` first.")
+    fd = -1
+    try:
+        fd = os.open(bf, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            _die(f"baseline file {bf} is not a regular file")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(_MAX_BASELINE_BYTES + 1)
+    except OSError as e:
+        _die(f"cannot read baseline file {bf}: {e.strerror or e}")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > _MAX_BASELINE_BYTES:
+        _die(f"baseline file {bf} is implausibly large")
+    try:
+        content = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        _die(f"baseline file {bf} is not valid UTF-8")
+    if not content:
+        _die(f"baseline file {bf} is empty")
     try:
         data = json.loads(content)
-        commit = data["commit"]
+    except json.JSONDecodeError:
+        data = None
+    if isinstance(data, dict):
+        commit = data.get("commit")
+        if not isinstance(commit, str):
+            _die(f"baseline file {bf} is malformed: 'commit' is not a string")
         key = os.environ.get("PIPEWATCH_HMAC_KEY")
         if key:
-            ts = data.get("timestamp", "")
-            if not _hmac_verify(commit, ts, data.get("hmac", ""), key):
-                sys.exit(
-                    "error: baseline HMAC verification failed — "
-                    "the baseline file may have been tampered with or replayed "
-                    "from an older baseline."
+            version = data.get("hmac_version", 1)
+            if version == _BASELINE_HMAC_VERSION:
+                expected = _hmac_sign_v2(data, key)
+            elif version == 1:
+                expected = _hmac_sign(commit, _as_str(data.get("timestamp")), key)
+                print(
+                    "warning: baseline uses legacy HMAC v1, which does not "
+                    "authenticate the whole baseline document. Re-sign with "
+                    "`pipewatch baseline` to upgrade to v2.",
+                    file=sys.stderr,
+                )
+            else:
+                _die(f"unsupported baseline HMAC version {version!r}")
+            if not _hmac_mod.compare_digest(expected, _as_str(data.get("hmac"))):
+                _die(
+                    "baseline HMAC verification failed — the baseline file may "
+                    "have been tampered with, or it was signed with a different key."
                 )
         return commit
-    except (json.JSONDecodeError, KeyError):
-        # Plain-text format (backward compat) — refuse if signing is configured,
-        # because an attacker could have replaced a signed JSON baseline with a
-        # raw SHA to bypass HMAC verification entirely.
-        if os.environ.get("PIPEWATCH_HMAC_KEY"):
-            sys.exit(
-                "error: PIPEWATCH_HMAC_KEY is set but the baseline file is not in "
-                "signed JSON format — refusing to proceed. Re-run `pipewatch baseline` "
-                "with the key set to create a fresh signed baseline."
-            )
-        return content  # unsigned plain-text baseline accepted only when no key is configured
+    # Plain-text format (backward compat) — refuse if signing is configured,
+    # because an attacker could have replaced a signed JSON baseline with a
+    # raw SHA to bypass HMAC verification entirely.
+    if os.environ.get("PIPEWATCH_HMAC_KEY"):
+        _die(
+            "PIPEWATCH_HMAC_KEY is set but the baseline file is not in "
+            "signed JSON format — refusing to proceed. Re-run `pipewatch baseline` "
+            "with the key set to create a fresh signed baseline."
+        )
+    return content  # unsigned plain-text baseline accepted only when no key is configured
+
+
+def _require_full_commit(repo: Path, raw: str) -> str:
+    """Validate a user-supplied --commit value: full SHA, existing commit."""
+    raw = raw.strip()
+    if not _SHA_RE.match(raw):
+        _die("--commit must be a full 40- or 64-character hex commit SHA")
+    r = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{raw}^{{commit}}"],
+                       cwd=repo, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    sha = r.stdout.strip()
+    if r.returncode != 0 or not _SHA_RE.match(sha):
+        _die(f"--commit {raw} is not a commit in this repository")
+    return sha
+
+
+def _is_shallow_repo(repo: Path) -> bool:
+    r = subprocess.run(["git", "rev-parse", "--is-shallow-repository"],
+                       cwd=repo, capture_output=True, text=True)
+    return r.returncode == 0 and r.stdout.strip() == "true"
+
+
+def _shallow_hint(repo: Path) -> str:
+    if _is_shallow_repo(repo):
+        return (" (this is a shallow clone: history before the clone boundary "
+                "is missing, so ancestry cannot be checked; run "
+                "`git fetch --unshallow`)")
+    return ""
+
+
+def _resolve_baseline_commit(repo: Path, raw: str) -> str:
+    """Turn baseline content into a verified full commit SHA.
+
+    Rejects anything that is not hex before it can reach git's argument
+    parser, then requires the commit to be an ancestor of HEAD so a
+    replayed/older baseline from another history cannot be used to suppress
+    findings. A shallow clone gets an explicit hint instead of a bare
+    "not an ancestor" error.
+    """
+    raw = raw.strip()
+    if not _HEX_RE.match(raw):
+        _die("baseline is not a hexadecimal commit SHA")
+    r = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{raw}^{{commit}}"],
+                       cwd=repo, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    sha = r.stdout.strip()
+    if r.returncode != 0 or not _SHA_RE.match(sha):
+        _die(f"baseline commit {raw} does not exist in this repository"
+             f"{_shallow_hint(repo)}")
+    ancestor = subprocess.run(["git", "merge-base", "--is-ancestor", sha, "HEAD"],
+                              cwd=repo, capture_output=True)
+    if ancestor.returncode != 0:
+        _die(
+            f"baseline commit {sha} is not an ancestor of HEAD{_shallow_hint(repo)} "
+            "— the baseline was replayed from another history or HEAD was "
+            "rewritten. Re-run `pipewatch baseline` on the current branch."
+        )
+    return sha
 
 
 # ── report ────────────────────────────────────────────────────────────────────
@@ -962,20 +1802,18 @@ def _findings_from_pinning(pinning: list[PinningFinding]) -> list[dict]:
         affected_files = sorted(set(p.path for p in instances))
         step_count = len(instances)
         file_count = len(affected_files)
-        action = ref.split("@")[0] if "@" in ref else ref
-        tag = ref.split("@")[1] if "@" in ref else "unversioned"
         file_list = ", ".join(affected_files[:5])
         if file_count > 5:
             file_list += f" … and {file_count - 5} more"
         out.append(_finding(
             f"PW-PIN-{i:03d}", "MEDIUM", "mutable-pin",
             f"Unpinned action: {ref}",
-            f"'{ref}' is not pinned to a commit SHA — mutable tags can be silently "
+            f"'{ref}' is not pinned to an immutable reference (commit SHA, or "
+            "OCI digest for docker:// images) — mutable tags can be silently "
             "overwritten by a supply-chain attacker. "
             f"Found in {step_count} step(s) across {file_count} file(s).",
             file_list,
-            f"fix: uses: {action}@<sha>  # {tag}\n"
-            f"  https://github.com/{action}/commits",
+            instances[0].recommendation,
         ))
     return out
 
@@ -986,7 +1824,7 @@ def _findings_from_env(diff: EnvDiff) -> list[dict]:
         out.append(_finding(f"PW-ENV-{i:03d}", "MEDIUM", "runner-drift",
             f"New environment variable: {var}",
             f"'{var}' present now but absent at baseline.",
-            "runner", f"{var}={val[:80]}")); i += 1
+            "runner", f"{var}={_display_env_value(var, val)[:80]}")); i += 1
     for var in diff.removed_vars:
         out.append(_finding(f"PW-ENV-{i:03d}", "LOW", "runner-drift",
             f"Environment variable removed: {var}", f"'{var}' absent now, present at baseline.",
@@ -995,7 +1833,9 @@ def _findings_from_env(diff: EnvDiff) -> list[dict]:
         out.append(_finding(f"PW-ENV-{i:03d}", "MEDIUM", "runner-drift",
             f"Environment variable changed: {var}",
             f"'{var}' changed — PATH changes can redirect tool execution.",
-            "runner", f"baseline='{old[:60]}'  current='{new[:60]}'")); i += 1
+            "runner",
+            f"baseline='{_display_env_value(var, old)[:60]}'  "
+            f"current='{_display_env_value(var, new)[:60]}'")); i += 1
     for tool in diff.new_tools:
         out.append(_finding(f"PW-ENV-{i:03d}", "LOW", "runner-drift",
             f"New tool present: {tool}", f"'{tool}' installed now, absent at baseline.",
@@ -1015,13 +1855,14 @@ def build_report(findings: list[dict], repo: "str | Path", baseline: Optional[st
     counts = {s: 0 for s in _SEV_ORDER}
     for f in findings:
         counts[f["severity"]] = counts.get(f["severity"], 0) + 1
+    non_scored = sum(1 for f in findings if f.get("non_scored") is True)
     report = {
         "schema_version": "1.0",
         "tool": "pipewatch", "version": __version__,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "repo": str(repo),
         "findings": sorted(findings, key=lambda x: _SEV_ORDER.get(x["severity"], 99)),
-        "summary": {"total": len(findings), **counts},
+        "summary": {"total": len(findings), **counts, "non_scored_count": non_scored},
     }
     # baseline_commit is `type: string` in the envelope schema — it must be
     # OMITTED when there is no baseline, not set to null. (pin-audit,
@@ -1031,18 +1872,28 @@ def build_report(findings: list[dict], repo: "str | Path", baseline: Optional[st
     return report
 
 
+def _use_color() -> bool:
+    return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
 def print_report(report: dict, verbose: bool = False) -> None:
     print(f"\npipewatch {report['version']}  {report['timestamp']}")
     print(f"repo:     {report['repo']}")
     if report.get("baseline_commit"):
         print(f"baseline: {report['baseline_commit']}")
+    for warning in report.get("warnings", []):
+        print(f"warning:  {warning}")
     print()
     if not report["findings"]:
         print("✓  No findings.\n")
         return
+    color = _use_color()
     for f in report["findings"]:
         sev = f["severity"]
-        print(f"{_ANSI.get(sev, '')}[{sev}]{_ANSI['RESET']}  {f['id']}  {f['title']}")
+        if color:
+            print(f"{_ANSI.get(sev, '')}[{sev}]{_ANSI['RESET']}  {f['id']}  {f['title']}")
+        else:
+            print(f"[{sev}]  {f['id']}  {f['title']}")
         if verbose:
             print(f"         {f['description']}")
             if f.get("evidence"):
@@ -1056,12 +1907,26 @@ def print_report(report: dict, verbose: bool = False) -> None:
     )
 
 
+def _exit_for_findings(findings: list[dict], fail_on: str) -> None:
+    """Exit 1 only if a finding is at or above --fail-on severity.
+
+    Tool-level errors exit 2 (see _die), so a CI consumer can distinguish
+    'the audit found something' from 'the audit could not run'.
+    """
+    if fail_on == "none" or not findings:
+        sys.exit(0)
+    threshold = _SEV_ORDER.get(fail_on.upper(), _SEV_ORDER["INFO"])
+    if any(_SEV_ORDER.get(f["severity"], 99) <= threshold for f in findings):
+        sys.exit(_EXIT_FINDINGS)
+    sys.exit(0)
+
+
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 def _repo(path: str) -> Path:
     p = Path(path).resolve()
     if not (p / ".git").exists():
-        sys.exit(f"error: {p} is not a git repository")
+        _die(f"{p} is not a git repository")
     return p
 
 
@@ -1085,29 +1950,31 @@ def _coverage_gap_report(repo: Path) -> dict:
     return build_report([finding], repo, None)
 
 
-def _resolve_baseline(repo: Path, override: Optional[str], as_json: bool) -> str:
-    """load_baseline(), with a schema-conformant way out of the
-    missing-baseline case (Addendum 4): a repo with no baseline has
-    never been evaluated, which is a coverage-gap finding, not a bare
-    stderr string — aggregate.py parses stdout as JSON and would
-    otherwise record pipewatch under `errors` with nothing actionable.
+def _resolve_baseline(repo: Path, override: Optional[str], as_json: bool,
+                      fail_on: str = "info") -> str:
+    """load_baseline(), then verify it is a real full commit SHA and an
+    ancestor of HEAD before any git command sees it.
 
-    Only the *missing* baseline takes this path. HMAC failures and
-    plain-text-with-key refusals still exit loudly in both modes —
-    tamper suspicion must never be demoted to a coverage-gap finding.
+    A repo with no baseline has never been evaluated, which is a
+    coverage-gap finding under --json, not a bare stderr string (exit 1, or 0
+    when --fail-on none explicitly asks for report-only). HMAC failures,
+    malformed baselines and replayed/non-ancestor baselines still exit loudly
+    in both modes (exit 2) — tamper suspicion must never be demoted to a
+    coverage-gap finding.
     """
     if override or (repo / _BASELINE_FILE).exists():
-        return load_baseline(repo, override)
+        return _resolve_baseline_commit(repo, load_baseline(repo, override))
     if as_json:
         print("error: no baseline set. Run `pipewatch baseline` first.", file=sys.stderr)
         _emit(_coverage_gap_report(repo), True, False)
-        sys.exit(1)
-    return load_baseline(repo, None)  # prints the human error, exits 1
+        sys.exit(0 if fail_on == "none" else _EXIT_FINDINGS)
+    _die("no baseline set. Run `pipewatch baseline` first.")
 
 
 def cmd_baseline(args):
+    _reset_read_cache()
     repo = _repo(args.repo)
-    commit = args.commit or git_head(repo)
+    commit = _require_full_commit(repo, args.commit) if args.commit else git_head(repo)
     save_baseline(repo, commit)
     signed = bool(os.environ.get("PIPEWATCH_HMAC_KEY"))
     suffix = " (HMAC-signed)" if signed else " (unsigned — set PIPEWATCH_HMAC_KEY to enable signing)"
@@ -1115,15 +1982,18 @@ def cmd_baseline(args):
 
 
 def cmd_scan(args):
+    _reset_read_cache()
     repo = _repo(args.repo)
-    commit = _resolve_baseline(repo, args.baseline, args.json)
+    commit = _resolve_baseline(repo, args.baseline, args.json, args.fail_on)
     diffs = diff_pipeline_files(repo, commit)
     steps = diff_fingerprints(repo, commit)
-    explained = frozenset(c.path for c in steps)
+    refused = _findings_from_refused_files(repo)
+    explained = frozenset({c.path for c in steps} | {f["location"] for f in refused})
     findings = (_findings_from_steps(steps)
-                + _findings_from_diffs(diffs, explained))
+                + _findings_from_diffs(diffs, explained)
+                + refused)
     _emit(build_report(findings, repo, commit), args.json, args.verbose)
-    sys.exit(1 if findings else 0)
+    _exit_for_findings(findings, args.fail_on)
 
 
 def _run_verify_shas(repo: Path, token: Optional[str]) -> list[dict]:
@@ -1138,45 +2008,61 @@ def _run_verify_shas(repo: Path, token: Optional[str]) -> list[dict]:
         return verify_pinned_shas(
             repo, find_pipeline_files, _is_sha_pinned, _finding,
             token=token, _version=__version__,
+            read_file=_read_pipeline_file, load_yaml=_load_yaml,
         )
     except VerifyNetworkError as e:
-        sys.exit(f"error: --verify-shas could not reach GitHub's API: {e}")
+        _die(f"--verify-shas could not reach GitHub's API: {e}")
 
 
 def cmd_pin_audit(args):
+    _reset_read_cache()
     repo = _repo(args.repo)
     findings = _findings_from_pinning(audit_pinning(repo))
     if args.verify_shas:
         findings += _run_verify_shas(repo, args.token or os.environ.get("GITHUB_TOKEN"))
+    findings += _findings_from_refused_files(repo)
     _emit(build_report(findings, repo, None), args.json, args.verbose)
-    sys.exit(1 if findings else 0)
+    _exit_for_findings(findings, args.fail_on)
 
 
 def cmd_static(args):
+    _reset_read_cache()
     repo = _repo(args.repo)
-    findings = static_analysis(repo)
+    findings = static_analysis(repo) + _findings_from_refused_files(repo)
     _emit(build_report(findings, repo, None), args.json, args.verbose)
-    sys.exit(1 if findings else 0)
+    _exit_for_findings(findings, args.fail_on)
 
 
 def cmd_snapshot(args):
-    snap = capture_snapshot()
-    save_snapshot(snap, Path(args.output))
+    out = Path(args.output)
+    snap = capture_snapshot(_snapshot_salt(out))
+    try:
+        save_snapshot(snap, out)
+    except OSError as e:
+        _die(f"cannot write snapshot to {args.output}: {e.strerror or e}")
     print(f"snapshot → {args.output}")
 
 
 def cmd_env_diff(args):
     base_snap = load_snapshot(Path(args.baseline_snapshot))
-    cur_snap = load_snapshot(Path(args.current_snapshot)) if args.current_snapshot else capture_snapshot()
-    findings = _findings_from_env(diff_snapshots(base_snap, cur_snap))
-    _emit(build_report(findings, args.repo or ".", None), args.json, args.verbose)
-    sys.exit(1 if findings else 0)
+    if args.current_snapshot:
+        cur_snap = load_snapshot(Path(args.current_snapshot))
+    else:
+        cur_snap = capture_snapshot(base_snap.salt)
+    env_diff = diff_snapshots(base_snap, cur_snap)
+    findings = _findings_from_env(env_diff)
+    report = build_report(findings, args.repo or ".", None)
+    if env_diff.warnings:
+        report["warnings"] = env_diff.warnings
+    _emit(report, args.json, args.verbose)
+    _exit_for_findings(findings, args.fail_on)
 
 
 def cmd_audit(args):
     """Full audit: scan + pin-audit + static analysis."""
+    _reset_read_cache()
     repo = _repo(args.repo)
-    commit = _resolve_baseline(repo, args.baseline, args.json)
+    commit = _resolve_baseline(repo, args.baseline, args.json, args.fail_on)
 
     diffs = diff_pipeline_files(repo, commit)
     steps = diff_fingerprints(repo, commit)
@@ -1199,15 +2085,19 @@ def cmd_audit(args):
     # bare path or "path::job[::step[n]]", so splitting on "::" is safe
     # for those specifically (this tool's own format, not a cross-tool
     # parse of the opaque `location` field the shared schema warns against).
+    # Coverage-gap findings count too: pipeline-file-change is fallback-only
+    # and must not double-count a file already reported as not analyzed.
+    refused = _findings_from_refused_files(repo)
     explained = frozenset(
         {c.path for c in steps}
         | {p.path for p in pinning}
         | {f["location"].split("::", 1)[0] for f in static_findings}
+        | {f["location"] for f in refused}
     )
-    findings = specific_findings + _findings_from_diffs(diffs, explained)
+    findings = specific_findings + _findings_from_diffs(diffs, explained) + refused
 
     _emit(build_report(findings, repo, commit), args.json, args.verbose)
-    sys.exit(1 if findings else 0)
+    _exit_for_findings(findings, args.fail_on)
 
 
 def cmd_init_runner(args):
@@ -1256,6 +2146,14 @@ def main():
                            help="Verify pinned SHAs exist via GitHub API.")
             s.add_argument("--token", metavar="TOKEN", help="GitHub PAT (or set GITHUB_TOKEN).")
 
+    def _output_args(s):
+        s.add_argument("--verbose", "-v", action="store_true")
+        s.add_argument("--json", action="store_true")
+        s.add_argument("--fail-on", choices=_FAIL_ON_CHOICES, default="info",
+                       type=str.lower, metavar="SEV",
+                       help="Lowest severity that exits 1 (default: info = any finding; "
+                            "none = never fail on findings). Tool errors always exit 2.")
+
     def _resolve_repo(args) -> str:
         return args.repo_pos if args.repo_pos else args.repo
 
@@ -1286,17 +2184,17 @@ def main():
 
     s = add("scan", "Diff pipeline files and step fingerprints against baseline.")
     _repo_args(s, baseline_flag=True)
-    s.add_argument("--verbose", "-v", action="store_true"); s.add_argument("--json", action="store_true")
+    _output_args(s)
     s.set_defaults(func=cmd_scan_w)
 
     s = add("pin-audit", "Flag uses: references not pinned to a commit SHA.")
     _repo_args(s, sha_verify=True)
-    s.add_argument("--verbose", "-v", action="store_true"); s.add_argument("--json", action="store_true")
+    _output_args(s)
     s.set_defaults(func=cmd_pin_w)
 
     s = add("static", "Static analysis: pull_request_target misuse, script injection, permissions, self-hosted runners, workflow_run chains.")
     _repo_args(s)
-    s.add_argument("--verbose", "-v", action="store_true"); s.add_argument("--json", action="store_true")
+    _output_args(s)
     s.set_defaults(func=cmd_static_w)
 
     s = add("snapshot", "Capture runner environment to JSON.")
@@ -1305,13 +2203,13 @@ def main():
 
     s = add("env-diff", "Diff two runner environment snapshots.")
     s.add_argument("baseline_snapshot"); s.add_argument("--current-snapshot", metavar="FILE")
-    s.add_argument("--repo", default="."); s.add_argument("--verbose", "-v", action="store_true")
-    s.add_argument("--json", action="store_true")
+    s.add_argument("--repo", default=".")
+    _output_args(s)
     s.set_defaults(func=cmd_env_diff)
 
     s = add("audit", "Full audit: scan + pin-audit + static analysis combined.")
     _repo_args(s, baseline_flag=True, sha_verify=True)
-    s.add_argument("--verbose", "-v", action="store_true"); s.add_argument("--json", action="store_true")
+    _output_args(s)
     s.set_defaults(func=cmd_audit_w)
 
     s = add("init-runner", "Print a GitHub Actions step block for runner environment monitoring.")

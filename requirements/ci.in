@@ -1,0 +1,10 @@
+# Hash-pinned CI/test dependencies, resolved under the CI interpreter (3.12)
+# so environment-markered transitives (e.g. typing-extensions for <3.13)
+# are locked too. Regenerate with:
+#   uv venv --python 3.12 /tmp/v123 && uv pip install --python /tmp/v123/bin/python pip-tools
+#   /tmp/v123/bin/pip-compile --generate-hashes --allow-unsafe requirements/ci.in
+pytest>=8
+jsonschema>=4
+pyyaml>=6.0,<7
+setuptools>=77
+wheel
