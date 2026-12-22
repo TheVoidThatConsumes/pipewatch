@@ -35,7 +35,7 @@ from typing import Optional
 import yaml
 from yaml.events import AliasEvent
 
-__version__ = "0.7.3"
+__version__ = "0.8.0"
 
 _BASELINE_FILE = ".pipewatch_baseline"
 _SNAPSHOT_FILE = ".pipewatch_env_snapshot.json"

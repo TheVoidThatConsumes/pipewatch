@@ -1,8 +1,8 @@
-name: release build
+name: release
 
-# Tag-triggered build verification. Publishing (PyPI / GitHub release) is a
-# manual step documented in README's "Releasing" section, because it needs
-# write credentials this workflow deliberately does not hold.
+# Tag-triggered build verification, then publication to PyPI via Trusted
+# Publishing (OIDC) -- no API tokens, and PyPI records a PEP 740 attestation.
+# The PyPI trusted publisher points at this repository and this workflow.
 on:
   push:
     tags: ["v*"]
@@ -13,6 +13,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # Trusted Publishing
 
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
@@ -37,3 +40,6 @@ jobs:
 
       - name: Confirm the built wheel matches the tag
         run: python scripts/check_wheel_version.py "$GITHUB_REF_NAME" dist/*.whl
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
