@@ -27,7 +27,7 @@ PIPEWATCH_CATEGORIES = {
     "pull-request-target", "script-injection", "permission-misconfig",
     "mutable-pin", "invalid-pin", "workflow-chain", "runner-drift",
     "pipeline-file-change", "workflow-step-tampering", "self-hosted-runner",
-    "coverage-gap",
+    "coverage-gap", "artifact-integrity",
 }
 
 
@@ -149,3 +149,29 @@ def test_synthetic_all_categories_envelope(repo):
     registered = _registered_categories()
     assert {f["category"] for f in report["findings"]} <= registered
     _validate(report)
+
+
+def test_artifact_integrity_finding_is_registered_and_schema_valid(repo):
+    write_workflow(repo, "artifact.yml", """\
+name: artifact
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: out
+          path: .
+          include-hidden-files: true
+""")
+    res = run_cli("static", "--json", str(repo))
+    assert res.returncode == 1
+    report = json.loads(res.stdout)
+    _validate(report)
+    art = [f for f in report["findings"] if f["id"].startswith("PW-ART-")]
+    assert len(art) == 1
+    assert art[0]["category"] == "artifact-integrity"
+    assert art[0]["category"] in _registered_categories()
+    assert art[0]["severity"] == "HIGH"

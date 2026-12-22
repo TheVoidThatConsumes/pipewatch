@@ -21,6 +21,7 @@ import hashlib
 import hmac as _hmac_mod
 import json
 import os
+import posixpath
 import re
 import shutil
 import stat
@@ -379,6 +380,26 @@ def _load_yaml(content) -> object:
         return yaml.load(content, Loader=_BoundedSafeLoader)
     except RecursionError as e:
         raise yaml.YAMLError("YAML document is nested too deeply") from e
+
+
+def _construct_yaml_bool(loader, node):
+    """Boolean constructor that leaves YAML 1.1 spellings as strings.
+
+    PyYAML resolves yes/no/on/off to bool, but GitHub Actions keeps them as
+    strings and actions compare inputs against the literal "true". Keeping
+    the original spelling makes ``lookup-only: yes`` (which saves a cache)
+    behave differently from ``lookup-only: true`` (which does not).
+    """
+    value = loader.construct_scalar(node)
+    lowered = value.strip().lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    return value
+
+
+_BoundedSafeLoader.add_constructor("tag:yaml.org,2002:bool", _construct_yaml_bool)
 
 
 class _TooComplex(Exception):
@@ -846,7 +867,11 @@ def _load_workflow_docs(repo: Path) -> dict[str, dict]:
 
 
 def _get_triggers(doc) -> dict:
-    """Parse `on:` block — PyYAML parses the bare `on` key as boolean True."""
+    """Parse `on:` block.
+
+    YAML 1.1 parsers can read the bare `on` key as boolean True; the bounded
+    loader keeps that spelling as the string "on", but both are accepted.
+    """
     doc = _as_dict(doc)
     on = doc.get("on")
     if on is None:
@@ -1231,6 +1256,362 @@ def _check_workflow_run_chains(docs: dict[str, dict]) -> list[dict]:
     return findings
 
 
+# actions/checkout persisted the job token in the workspace's git config up to
+# v5; v6 moved it to $RUNNER_TEMP. A later artifact upload or cache save in the
+# same job can package either copy. Anchored with $ so
+# checkout-something-else / cache/restore don't match; action refs are
+# case-insensitive.
+_CHECKOUT_RE = re.compile(r"^actions/checkout(@[^@]+)?$", re.IGNORECASE)
+_UPLOAD_ARTIFACT_RE = re.compile(r"^actions/upload-artifact(@[^@]+)?$", re.IGNORECASE)
+_CACHE_RE = re.compile(r"^actions/cache(@[^@]+)?$", re.IGNORECASE)
+_CACHE_SAVE_RE = re.compile(r"^actions/cache/save(@[^@]+)?$", re.IGNORECASE)
+_WORKSPACE_EXPR_RE = re.compile(r"\$\{\{\s*github\.workspace\s*\}\}", re.IGNORECASE)
+_RUNNER_TEMP_EXPR_RE = re.compile(r"\$\{\{\s*runner\.temp\s*\}\}", re.IGNORECASE)
+_GLOB_CHARS = frozenset("*?[")
+
+
+def _input_true(value) -> bool:
+    """An action boolean input is true only for bool True or the string 'true'.
+
+    _BoundedSafeLoader keeps the YAML 1.1 spellings (yes/on) as strings,
+    because Actions compares inputs against the literal string "true".
+    """
+    return value is True or (
+        isinstance(value, str) and value.strip().lower() == "true")
+
+
+def _step_if_false(step: dict) -> bool:
+    """True when a step's if: condition is statically always false."""
+    raw = step.get("if")
+    if raw is False:
+        return True
+    if not isinstance(raw, str):
+        return False
+    expr = raw.strip()
+    m = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", expr, re.DOTALL)
+    if m:
+        expr = m.group(1).strip()
+    return expr.lower() in ("false", "0")
+
+
+def _norm_rel(value: str) -> str:
+    value = value.replace("\\", "/").strip()
+    if not value:
+        return ""
+    norm = posixpath.normpath(value)
+    return "" if norm == "." else norm
+
+
+def _action_ref_version(uses: str) -> tuple[Optional[int], Optional[int]]:
+    """(major, minor) of an action ref; (None, None) for SHA/branch refs."""
+    ref = uses.rpartition("@")[2].strip() if "@" in uses else ""
+    m = re.fullmatch(r"v?(\d+)(?:\.(\d+))?(?:\.\d+)?", ref, re.IGNORECASE)
+    if not m:
+        return None, None
+    return int(m.group(1)), (int(m.group(2)) if m.group(2) is not None else None)
+
+
+def _checkout_workspace_path(step: dict) -> Optional[str]:
+    """Workspace-relative checkout directory, or None when unknown.
+
+    '' is the workspace root and a named path is exact. None means the path is
+    an expression/absolute/home value that cannot be resolved: the checkout
+    could be anywhere in the workspace, so sinks are matched conservatively.
+    """
+    raw = _as_dict(step.get("with")).get("path")
+    text = _as_str(raw).strip()
+    if not text:
+        return ""
+    m = _WORKSPACE_EXPR_RE.match(text)
+    if m:
+        text = text[m.end():].lstrip("/\\")
+    if ("${{" in text or text.startswith(("/", "~"))
+            or re.match(r"^[A-Za-z]:[\\/]", text)):
+        return None
+    return _norm_rel(text)
+
+
+def _checkout_persists_credentials(step: dict) -> tuple[bool, str]:
+    """Whether actions/checkout leaves the token in git config, and why.
+
+    actions/checkout enables persistence only for the string "true"
+    (case-insensitive); yes/no/on/off all disable it. A missing value uses the
+    action's default (true). An unresolved expression is treated as persisted
+    (conservative).
+    """
+    raw = _as_dict(step.get("with")).get("persist-credentials")
+    if raw is None:
+        return True, "default (true)"
+    if isinstance(raw, str):
+        text = raw.strip()
+        if "${{" in text:
+            return True, f"unresolved ({text[:60]})"
+        return text.lower() == "true", (text.lower() or "empty")
+    if raw is True:
+        return True, "true"
+    return False, str(raw).lower()
+
+
+def _artifact_cache_sink(step: dict) -> Optional[str]:
+    """'artifact upload' / 'cache save' when this step can capture files.
+
+    actions/cache saves in its post step unless lookup-only is set;
+    actions/cache/restore never saves. Whether the cache key hits (and so
+    is not actually saved) is not statically knowable.
+    """
+    uses = _as_str(step.get("uses")).strip()
+    if _UPLOAD_ARTIFACT_RE.match(uses):
+        return "artifact upload"
+    if _CACHE_SAVE_RE.match(uses):
+        return "cache save"
+    if _CACHE_RE.match(uses):
+        if _input_true(_as_dict(step.get("with")).get("lookup-only")):
+            return None
+        return "cache save"
+    return None
+
+
+def _upload_hidden_required(step: dict) -> bool:
+    """True when upload-artifact excludes hidden files.
+
+    include-hidden-files exists since v4.4.0: v3 and v4.0-4.3 always include
+    hidden files. A ref we cannot resolve (SHA/branch) and an unresolved
+    expression are treated conservatively as included.
+    """
+    raw = _as_dict(step.get("with")).get("include-hidden-files")
+    if _input_true(raw):
+        return False
+    if isinstance(raw, str) and "${{" in raw:
+        return False  # unresolved: conservative, assume hidden files included
+    major, minor = _action_ref_version(_as_str(step.get("uses")))
+    if major is None or major < 4:
+        return False
+    if major == 4:
+        return minor is None or minor >= 4
+    return True
+
+
+def _path_entries(step: dict) -> list[str]:
+    """Path input entries of an upload/cache step (multiline or list)."""
+    raw = _as_dict(step.get("with")).get("path")
+    if isinstance(raw, list):
+        raw = "\n".join(_as_str(item) for item in raw)
+    if not isinstance(raw, str):
+        return []
+    return [line.strip() for line in raw.splitlines() if line.strip()]
+
+
+def _path_kind(entry: str) -> tuple[str, str]:
+    """Classify a sink path entry: (kind, normalized relative remainder)."""
+    text = entry.strip()
+    if not text:
+        return "unknown", ""
+    m = _WORKSPACE_EXPR_RE.search(text)
+    if m:
+        if m.start() != 0:
+            return "unknown", ""
+        rest = text[m.end():].lstrip("/\\")
+        if "${{" in rest:
+            return "unknown", ""
+        return "workspace", _norm_rel(rest)
+    m = _RUNNER_TEMP_EXPR_RE.search(text)
+    if m:
+        if m.start() != 0:
+            return "unknown", ""
+        rest = text[m.end():].lstrip("/\\")
+        if "${{" in rest:
+            return "unknown", ""
+        return "runner_temp", _norm_rel(rest)
+    if "${{" in text:
+        return "unknown", ""
+    if text == "~":
+        return "home", ""
+    if text.startswith("~/"):
+        return "home", _norm_rel(text[2:])
+    if text.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", text):
+        return "absolute", _norm_rel(text)
+    return "relative", _norm_rel(text)
+
+
+def _glob_prefix(rel: str) -> Optional[str]:
+    """Literal segment prefix before the first glob segment, or None."""
+    if not any(c in rel for c in _GLOB_CHARS):
+        return None
+    parts = []
+    for seg in rel.split("/"):
+        if any(c in seg for c in _GLOB_CHARS):
+            break
+        parts.append(seg)
+    return "/".join(parts)
+
+
+def _entry_can_capture(entry: str, checkout_rel: Optional[str], *,
+                       hidden_required: bool) -> bool:
+    """Whether a sink path entry can capture ``<checkout>/.git/config``.
+
+    ``checkout_rel`` None means the checkout location is unknown, so any entry
+    that could capture some location in the workspace matches.
+    ``hidden_required`` means the sink excludes hidden files (upload-artifact
+    on versions with include-hidden-files), so only a path that explicitly
+    names .git (or something inside it) can capture the credentials.
+    actions/cache archives exactly the given paths, hidden files included.
+    """
+    kind, rel = _path_kind(entry)
+    if kind == "unknown":
+        return True
+    if kind == "absolute":
+        if hidden_required:
+            # upload-artifact still drops hidden files, so only an
+            # explicitly named .git segment can capture the credentials.
+            return ".git" in rel.split("/")
+        return True  # workspace location unknown: conservative
+    if kind == "home":
+        if hidden_required:
+            return False
+        # Hosted runners: ~ is /home/runner and the workspace lives under
+        # ~/work/<repo>/<repo>, so ~, ~/work and ~/work/... are treated as
+        # potentially capturing; ~/.npm and other ~/x are not.
+        return rel == "" or rel == "work" or rel.startswith("work/")
+    if kind == "runner_temp":
+        if hidden_required:
+            return ".git" in rel.split("/")
+        # ${{ runner.temp }} itself is not the workspace; only upward paths
+        # could be an ancestor.
+        return rel == ".." or rel.startswith("../")
+    if checkout_rel is None:
+        if hidden_required:
+            return ".git" in rel.split("/")
+        return True
+    target = _norm_rel(f"{checkout_rel}/.git" if checkout_rel else ".git")
+    glob_prefix = _glob_prefix(rel)
+    if hidden_required:
+        if glob_prefix is not None:
+            return glob_prefix == target or glob_prefix.startswith(target + "/")
+        return rel == target or rel.startswith(target + "/")
+    if rel == "":
+        return True  # workspace root (or "." / "./" / ${{ github.workspace }})
+    if rel == ".." or rel.startswith("../"):
+        return True  # ancestor of the workspace (conservative beyond one level)
+    if glob_prefix is not None:
+        if glob_prefix == "":
+            return True
+        return target == glob_prefix or target.startswith(glob_prefix + "/")
+    return (rel == target or target.startswith(rel + "/")
+            or rel.startswith(target + "/"))
+
+
+def _entry_can_capture_runner_temp(entry: str) -> bool:
+    """Whether a sink path entry can capture $RUNNER_TEMP (v6 credentials)."""
+    kind, rel = _path_kind(entry)
+    if kind in ("unknown", "absolute"):
+        return True
+    if kind == "runner_temp":
+        return rel == "" or rel == ".." or rel.startswith("../")
+    if kind == "home":
+        # ~ is an ancestor of RUNNER_TEMP; ~/work contains _temp; deeper
+        # descendants are conservatively included.
+        return rel == "" or rel == "work" or rel.startswith("work/")
+    # Workspace-relative: the workspace is not RUNNER_TEMP; only upwards.
+    return rel == ".." or rel.startswith("../")
+
+
+def _sink_capture(sink: str, step: dict, persisted: dict[Optional[str], tuple]):
+    """First (checkout path, checkout info, where) a sink can capture, if any."""
+    entries = _path_entries(step)
+    hidden_required = sink == "artifact upload" and _upload_hidden_required(step)
+    for co_rel, info in persisted.items():
+        major = info[3]
+        if major is None or major <= 5:
+            if not entries or any(
+                    _entry_can_capture(e, co_rel, hidden_required=hidden_required)
+                    for e in entries):
+                return co_rel, info, "workspace"
+        if major is None or major >= 6:
+            if not entries or any(_entry_can_capture_runner_temp(e) for e in entries):
+                return co_rel, info, "runner_temp"
+    return None
+
+
+def _check_artifact_credential_leaks(docs: dict[str, dict]) -> list[dict]:
+    """Flag checkout credentials that a later artifact upload / cache save can capture.
+
+    Same job only, and only when the sink step comes after a checkout that
+    left credentials persisted. A sink before the checkout, or in another
+    job, cannot see that checkout's token. actions/checkout v5 and earlier
+    keep the token in the workspace git config; v6+ keeps it in RUNNER_TEMP.
+    A SHA/branch ref is unresolvable and therefore matched conservatively
+    against both locations.
+    """
+    findings = []
+    for path, doc in docs.items():
+        for job_name, job_def in _iter_jobs(doc):
+            # Latest checkout per workspace-relative path (None = unknown):
+            # -> (step index, uses, persist reason, major version)
+            persisted: dict[Optional[str], tuple[int, str, str, Optional[int]]] = {}
+            for idx, step in _iter_steps(job_def):
+                if _step_if_false(step):
+                    continue
+                uses = _as_str(step.get("uses")).strip()
+                if _CHECKOUT_RE.match(uses):
+                    rel = _checkout_workspace_path(step)
+                    persists, why = _checkout_persists_credentials(step)
+                    major, _minor = _action_ref_version(uses)
+                    if persists:
+                        persisted[rel] = (idx, uses, why, major)
+                    else:
+                        # configureAuth() calls removeAuth() first, so a
+                        # later checkout at the same path clears earlier auth.
+                        persisted.pop(rel, None)
+                    continue
+                sink = _artifact_cache_sink(step)
+                if sink is None or not persisted:
+                    continue
+                match = _sink_capture(sink, step, persisted)
+                if match is None:
+                    continue
+                co_rel, (co_idx, co_uses, co_why, co_major), where = match
+                step_name = _as_str(step.get("name")) or uses
+                path_val = _as_dict(step.get("with")).get("path")
+                path_ev = (f"  path={_canonical_json(path_val)[:120]}"
+                           if path_val is not None else "")
+                checkout_dir = ("<unknown>" if co_rel is None else (co_rel or "."))
+                if where == "runner_temp":
+                    version_note = (
+                        "actions/checkout v6 stores its token in "
+                        "$RUNNER_TEMP/git-credentials-*.config (not the "
+                        "workspace), and this sink can capture RUNNER_TEMP.")
+                elif co_major is None:
+                    version_note = (
+                        "The checkout ref does not resolve to a major version "
+                        "(SHA or branch), so both workspace and RUNNER_TEMP "
+                        "credential locations are considered conservatively.")
+                else:
+                    version_note = (
+                        f"actions/checkout v{co_major} persists the token in the "
+                        "workspace git config (v6+ moved it to RUNNER_TEMP).")
+                where_text = ("the workspace git config" if where == "workspace"
+                              else "$RUNNER_TEMP")
+                findings.append(_finding(
+                    f"PW-ART-{len(findings)+1:03d}", "HIGH",
+                    "artifact-integrity",
+                    f"Checkout credentials exposed to {sink}: {path}::{job_name}::step[{idx}]",
+                    f"Job '{job_name}' checks out at '{checkout_dir}' with actions/checkout "
+                    f"while credentials stay persisted (persist-credentials: {co_why}, "
+                    f"step[{co_idx}]), then step[{idx}] ('{step_name}') can capture "
+                    f"workspace files ({sink}). {version_note} The token in "
+                    f"{where_text} can end up inside the artifact/cache. Set "
+                    "persist-credentials: false on the checkout, or upload only paths "
+                    "that cannot contain git credentials.",
+                    f"{path}::{job_name}::step[{idx}]",
+                    f"checkout step[{co_idx}] at '{checkout_dir}' uses={co_uses} "
+                    f"persist-credentials={co_why}; "
+                    f"sink step[{idx}] uses={uses or '(no uses)'}{path_ev}",
+                ))
+    return findings
+
+
+
+
 def static_analysis(repo: Path) -> list[dict]:
     """Run all static checks that don't require a baseline commit."""
     docs = _load_workflow_docs(repo)
@@ -1240,6 +1621,7 @@ def static_analysis(repo: Path) -> list[dict]:
         + _check_permissions(docs)
         + _check_self_hosted(docs)
         + _check_workflow_run_chains(docs)
+        + _check_artifact_credential_leaks(docs)
     )
 
 
@@ -1704,9 +2086,9 @@ def _resolve_baseline_commit(repo: Path, raw: str) -> str:
 
 def _finding(fid, severity, category, title, description, location, evidence=""):
     loc = location or ""
-    parts = loc.split(":")
-    workflow = parts[0] if parts else None
-    step = parts[1] if len(parts) > 1 else None
+    parts = loc.split("::")
+    workflow = parts[0] if parts and parts[0] else None
+    step = "::".join(parts[1:]) if len(parts) > 1 else None
     return {"id": fid, "severity": severity, "category": category,
             "title": title, "description": description,
             "location": location, "evidence": evidence,
@@ -2204,7 +2586,7 @@ def main():
     _output_args(s)
     s.set_defaults(func=cmd_pin_w)
 
-    s = add("static", "Static analysis: pull_request_target misuse, script injection, permissions, self-hosted runners, workflow_run chains.")
+    s = add("static", "Static analysis: pull_request_target misuse, script injection, permissions, self-hosted runners, workflow_run chains, checkout credential leakage.")
     _repo_args(s)
     _output_args(s)
     s.set_defaults(func=cmd_static_w)

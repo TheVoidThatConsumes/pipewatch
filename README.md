@@ -21,6 +21,7 @@ CI/CD pipelines are high-value targets, given that they run with elevated permis
 | **Invalid pinned SHAs** | Pinned SHAs that do not exist in the upstream action repo (typos, deleted commits, fork SHAs) |
 | **Unsafe workflow_run chains** | Write-permissioned workflows triggered indirectly by external pull requests or issues, creating a privilege escalation path |
 | **Self-hosted runners** | Non-ephemeral runners that persist state between runs and are not managed by GitHub |
+| **Checkout credential leakage** | `actions/checkout` leaves its token in the workspace git config (v5 and earlier) or `$RUNNER_TEMP` (v6+); a later `actions/upload-artifact` or `actions/cache` save in the same job that reaches that directory can package it into the artifact or cache. For the workspace case, upload-artifact must include hidden files or name `.git` |
 | **Runner environment drift** | Env var and tool version changes between CI runs that could indicate a compromised or modified runner |
 
 Findings are severity-ranked (CRITICAL -> HIGH -> MEDIUM -> LOW -> INFO) and always include a location, description, and evidence field.
@@ -106,7 +107,7 @@ Static analysis with no baseline required. Audits all GitHub Actions workflow fi
 pipewatch static [--repo PATH] [--verbose] [--json]
 ```
 
-Checks: `pull_request_target` misuse, script injection, missing or overpermissioned `permissions:` blocks, `secrets: inherit`, self-hosted runners, unsafe `workflow_run` trigger chains.
+Checks: `pull_request_target` misuse, script injection, missing or overpermissioned `permissions:` blocks, `secrets: inherit`, self-hosted runners, unsafe `workflow_run` trigger chains, checkout credentials exposed to artifact uploads or cache saves.
 
 ---
 
@@ -185,6 +186,7 @@ pipewatch init-runner [--snapshot-path PATH]
 | `PW-PIN-NNN` | Unpinned action reference | MEDIUM |
 | `PW-SHA-NNN` | Pinned SHA not found in upstream repo | HIGH |
 | `PW-RUNNER-NNN` | Self-hosted runner | INFO |
+| `PW-ART-NNN` | Checkout credentials exposed to artifact upload / cache save | HIGH |
 | `PW-ENV-NNN` | Runner environment drift | MEDIUM / LOW |
 | `PW-GAP-001` | No baseline configured -- nothing was compared (`non_scored` coverage gap) | INFO |
 

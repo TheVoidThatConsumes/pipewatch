@@ -488,3 +488,101 @@ format-downgrade checks; the README now says exactly that.
   `permission-misconfig`. Real scopes (`contents`, `actions`, `packages`, ...)
   are still flagged at workflow and job level.
 
+---
+
+## Addendum 7 (Dec 22 2026) — PW-I1: checkout credential leakage into artifacts/caches
+
+`actions/checkout` persisted the job token in the workspace's git config up
+to v5. A later `actions/upload-artifact` or cache save in the same job could
+package that config into the artifact/cache. New static check
+`_check_artifact_credential_leaks`, emitted as `PW-ART-NNN`, severity
+`HIGH`, category `artifact-integrity`.
+
+### Judgment calls
+
+- **Category**: `artifact-integrity` is already registered, but its
+  `used_by` lists only `molt`. The taxonomy is controller-owned, so the
+  vendored copy was not edited; the needed upstream change is to add
+  `pipewatch` to that slug's `used_by`.
+- **Version-aware (verified against upstream source)**: checkout v4 and v5
+  write the token into the workspace `.git/config`
+  (`configureToken()` defaults to `<workdir>/.git/config`). Checkout v6
+  writes it to `$RUNNER_TEMP/git-credentials-<uuid>.config` and only an
+  `includeIf` entry in `.git/config`. Major versions <= 5 are checked for
+  workspace capture; v6+ is checked for RUNNER_TEMP capture instead (a
+  cache/upload that reaches `${{ runner.temp }}` or an ancestor still leaks
+  the v6 token, which is not hidden). A SHA/branch ref has no resolvable
+  major version, so both locations are considered conservatively and the
+  finding text says so. For SHA-pinned checkouts the version-specific branch
+  is therefore inert: they are flagged for either location already.
+- **Ordering and job scope**: only a sink step *after* a persisted checkout
+  in the *same job* is flagged. A sink before the checkout, or in another
+  job, cannot see that checkout's token.
+- **Persist detection matches actions/checkout**: upstream enables
+  persistence only when the input upper-cases to `TRUE`, so only `true`
+  (case-insensitive) persists; `no`, `yes`, `on`, `off` and `false` all
+  disable it. A missing value uses the action default (`true`). An
+  unresolved expression (e.g. `${{ inputs.persist }}`) is treated as
+  persisted conservatively and the evidence says `unresolved`.
+- **Multi-checkout is per path** (corrected from the first version of this
+  addendum, which claimed any earlier checkout keeps counting): each
+  `actions/checkout` runs `removeAuth()` from `configureAuth()` first, so a
+  later checkout at the *same* path with `persist-credentials: false` (or a
+  v6 checkout) clears the earlier auth there. A later checkout at a
+  *different* path only clears its own path, so an earlier persisted
+  checkout elsewhere still counts.
+- **Sinks**: `actions/upload-artifact`; `actions/cache/save`; and
+  `actions/cache` unless `lookup-only` is true (it saves in its post step).
+  `actions/cache/restore` never saves and is not a sink. Whether a cache key
+  hits (and so is not actually saved) is not statically knowable, so
+  `actions/cache` is kept as a potential save.
+- **upload-artifact hidden files are version-aware**: `include-hidden-files`
+  exists since v4.4.0. v3 and v4.0-4.3 always include hidden files, so `.git`
+  is captured there; v4.4+ excludes it unless `include-hidden-files: true`
+  or the path explicitly names `.git` (or something inside it). An
+  expression value or an unresolvable SHA/branch ref is treated
+  conservatively as "hidden files included". `actions/cache` archives
+  exactly its paths, hidden included.
+- **Static path evaluation**: `${{ github.workspace }}` suffixes are
+  stripped of leading separators before normalization, so
+  `${{ github.workspace }}/sub` equals `sub` and
+  `${{ github.workspace }}/.git` equals `.git`. Workspace-root paths
+  (`.`, `./`, `${{ github.workspace }}`), ancestors and paths that
+  explicitly name `.git` are treated as able to capture; `dist/` and other
+  provably unrelated paths are skipped. An unknown checkout path
+  (`${{ inputs.dir }}`, absolute, `~`) matches any sink conservatively.
+  For upload-artifact's hidden-file default, an absolute path only counts
+  when it explicitly has a `.git` segment. Unresolved expressions stay
+  conservative (flagged), and a plain absolute path stays conservative for
+  caches (the workspace could be anywhere). Home paths: `~`, `~/work` and
+  anything under `~/work/` are treated as potentially capturing (hosted
+  runners put the workspace under `~/work/<repo>/<repo>`); other `~/x`
+  paths such as `~/.npm` are not.
+- **Statically false steps**: a checkout or sink with `if: false` /
+  `if: ${{ false }}` never runs and is skipped.
+- **YAML 1.1 booleans**: `_BoundedSafeLoader` now keeps the spellings
+  `yes/no/on/off` as strings (only `true`/`false` become booleans), matching
+  Actions' string comparison for action inputs: `lookup-only: yes` saves a
+  cache and `include-hidden-files: yes` does not include hidden files.
+- **Action matching is case-insensitive** and anchored, so
+  `Actions/Checkout@v4` matches but `actions/checkout-something-else@v4`
+  does not.
+- **Composite actions are not scanned**: only workflow files under
+  `.github/workflows/` are analyzed; a `uses:` of a local composite action
+  is opaque here (its internal checkout/upload steps are invisible).
+  Pipeline discovery was deliberately left unchanged.
+- **Glob heuristic is limited**: `_GLOB_CHARS` understands `*`, `?` and
+  `[` only. Brace (`{a,b}`) and extglob (`!(...)`, `+(...)`, `@(...)`)
+  patterns are treated as literal segments, which can under- or
+  over-approximate; unresolved cases fall back to the conservative branch.
+- One finding per sink step; `location` is the sink step
+  (`path::job::step[n]`) and the evidence names the checkout step it
+  follows. The native `step` field is now populated from `::` separators.
+
+### Verified
+
+`python3 -m pytest -q` (full suite, including new vulnerable/safe-shape
+regression tests and a registered-category + envelope-schema test) and
+`pipewatch audit --json .` on this repo.
+
+
