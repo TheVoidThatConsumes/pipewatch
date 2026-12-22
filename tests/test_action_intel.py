@@ -1,5 +1,6 @@
 """PW-I2: action reputation checks -- typosquat, advisories, archived."""
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -294,11 +295,19 @@ def test_token_cli_without_verify_module_has_no_traceback(tmp_path):
     git(r, "commit", "-qm", "init")
 
     script = tmp_path / "pipewatch.py"
-    shutil.copy(REPO_ROOT / "pipewatch.py", script)  # deliberately no verify module
+    shutil.copy(REPO_ROOT / "pipewatch.py", script)
+    # Simulate the missing module deterministically: an installed pipewatch
+    # would otherwise satisfy the import from site-packages (CI), while a
+    # source-only machine would not.
+    shadow = tmp_path / "shadow"
+    shadow.mkdir()
+    (shadow / "pipewatch_verify.py").write_text(
+        "raise ImportError('simulated: no pipewatch_verify')\n")
     res = subprocess.run(
         [sys.executable, str(script), "pin-audit", "--json", "--token",
          "faketoken", str(r)],
-        capture_output=True, text=True, timeout=60)
+        capture_output=True, text=True, timeout=60,
+        env={**os.environ, "PYTHONPATH": str(shadow)})
     assert "Traceback" not in res.stderr
     report = json.loads(res.stdout)
     assert any("pipewatch_verify.py is not available" in w
