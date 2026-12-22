@@ -78,6 +78,8 @@ pipewatch audit --verify-shas
 
 Records the current (or a specified) commit as the integrity reference point. Set `PIPEWATCH_HMAC_KEY` to store a signed baseline. If the file is modified to suppress future findings, the HMAC check will fail and the tool will refuse to proceed.
 
+An intentional pipeline edit (including a Dependabot bump of a pinned action SHA) always shows as step-fingerprint drift until the baseline is regenerated after merge: the drift findings on the PR are the gate working. Merge deliberately, then re-run `pipewatch baseline` with the key and commit the refreshed baseline as its own follow-up commit.
+
 ```
 pipewatch baseline [--repo PATH] [--commit SHA]
 ```
