@@ -24,6 +24,7 @@ CI/CD pipelines are high-value targets, given that they run with elevated permis
 | **Unsafe workflow_run chains** | Write-permissioned workflows triggered indirectly by external pull requests or issues, creating a privilege escalation path |
 | **Self-hosted runners** | Non-ephemeral runners that persist state between runs and are not managed by GitHub |
 | **Checkout credential leakage** | `actions/checkout` leaves its token in the workspace git config (v5 and earlier) or `$RUNNER_TEMP` (v6+); a later `actions/upload-artifact` or `actions/cache` save in the same job that reaches that directory can package it into the artifact or cache. For the workspace case, upload-artifact must include hidden files or name `.git` |
+| **Cache poisoning** | A cache written by a workflow on an untrusted trigger (`pull_request_target`, `workflow_run`, `issue_comment`, `issues`, `discussion`, `discussion_comment`) and restored by a privileged workflow (release/publish/deploy job, environment-gated deploy, or a trusted branch with write permissions) under the same key, a key prefix, or an overlapping restore-key |
 | **Runner environment drift** | Env var and tool version changes between CI runs that could indicate a compromised or modified runner |
 
 Findings are severity-ranked (CRITICAL -> HIGH -> MEDIUM -> LOW -> INFO) and always include a location, description, and evidence field.
@@ -109,7 +110,7 @@ Static analysis with no baseline required. Audits all GitHub Actions workflow fi
 pipewatch static [--repo PATH] [--verbose] [--json]
 ```
 
-Checks: `pull_request_target` misuse, script injection, missing or overpermissioned `permissions:` blocks, `secrets: inherit`, self-hosted runners, unsafe `workflow_run` trigger chains, checkout credentials exposed to artifact uploads or cache saves.
+Checks: `pull_request_target` misuse, script injection, missing or overpermissioned `permissions:` blocks, `secrets: inherit`, self-hosted runners, unsafe `workflow_run` trigger chains, checkout credentials exposed to artifact uploads or cache saves, and cache poisoning across workflows.
 
 ---
 
@@ -203,6 +204,7 @@ pipewatch init-runner [--snapshot-path PATH]
 | `PW-DATA-NNN` | Bundled action dataset unavailable -- checks did not run (`non_scored` coverage gap) | INFO |
 | `PW-RUNNER-NNN` | Self-hosted runner | INFO |
 | `PW-ART-NNN` | Checkout credentials exposed to artifact upload / cache save | HIGH |
+| `PW-CACHE-NNN` | Cache written on an untrusted trigger and restored by a privileged workflow | HIGH |
 | `PW-ENV-NNN` | Runner environment drift | MEDIUM / LOW |
 | `PW-GAP-001` | No baseline configured -- nothing was compared (`non_scored` coverage gap) | INFO |
 
@@ -310,6 +312,8 @@ Use `init-runner` to add runner environment monitoring alongside the audit step.
 **Fail-loud SHA verification** -- `--verify-shas` raises a hard error when GitHub's API cannot be reached, instead of reporting a clean scan. A network outage must never look like "all pins valid".
 
 **Offline-first action intelligence** -- typosquat, advisory and archived checks read bundled JSON datasets (`pipewatch_data/`) by default, so the registered `gossamer audit` path stays fully offline. Each dataset carries its own `checked` date and max age; stale data is a warning, never a silent clean result, and an unusable dataset is a non-scored coverage gap. The only network use is the optional `--token` archived lookup, which is bounded (25 repositories), deduplicated, and turns every API failure into a warning rather than a crash. See `DECISIONS.md` (PW-I2) for provenance and the update procedure.
+
+**Cache trust boundaries** -- GitHub scopes a cache written by a fork PR to that PR's merge ref, so a `pull_request` run cannot poison the base branch's cache; `pull_request_target`, `workflow_run`, `issue_comment` and similar base-context triggers can, and their entries are visible to release and deploy workflows. pipewatch pairs those writes with reads in privileged workflows and reports the shared key or restore-key prefix. An explicit `cache-mode: read`/`none` at job or workflow level suppresses the write; an absent or unresolved `cache-mode` is treated conservatively as writable, because pipewatch cannot see repository cache settings. Equal keys are only paired when their static path sets can share a cache version. Dynamic `${{ ... }}` key parts are compared as exact text only -- pipewatch never guesses what an expression evaluates to. See `DECISIONS.md` (PW-I4).
 
 **Stdlib-first** -- `pyyaml` is the only dependency. The tool audits supply-chain risk and its own footprint is minimal by design.
 

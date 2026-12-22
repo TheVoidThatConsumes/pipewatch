@@ -556,3 +556,539 @@ def test_persist_credentials_yes_disables_persistence():
     steps = [{"uses": "actions/checkout@v4",
               "with": {"persist-credentials": "yes"}}, UPLOAD]
     assert _artifact_findings(steps) == []
+
+
+# ── PW-I4: cache poisoning across workflows ──────────────────────────────────
+
+KEY = "deps-${{ hashFiles('**/package-lock.json') }}-linux-x64"
+
+
+def _cache_wf(on, steps, *, job="build", environment=None, permissions=None,
+              name=None):
+    job_def = {"runs-on": "ubuntu-latest", "steps": steps}
+    if environment is not None:
+        job_def["environment"] = environment
+    doc = {"on": on, "jobs": {job: job_def}}
+    if permissions is not None:
+        doc["permissions"] = permissions
+    if name is not None:
+        doc["name"] = name
+    return doc
+
+
+def _poison_findings(docs):
+    return pipewatch._check_cache_poisoning(docs)
+
+
+def _save(key, uses="actions/cache/save@v4"):
+    return {"uses": uses, "with": {"path": "~/.npm", "key": key}}
+
+
+def _restore(key, restore_keys=None, uses="actions/cache/restore@v4"):
+    with_block = {"path": "~/.npm", "key": key}
+    if restore_keys is not None:
+        with_block["restore-keys"] = restore_keys
+    return {"uses": uses, "with": with_block}
+
+
+def test_cache_poisoning_cross_workflow_flagged():
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target", [_save(KEY)]),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}}, [_restore(KEY)],
+                                 job="publish", name="release"),
+    }
+    findings = _poison_findings(docs)
+    assert len(findings) == 1
+    f = findings[0]
+    assert f["severity"] == "HIGH"
+    assert f["category"] == "artifact-integrity"
+    assert f["id"] == "PW-CACHE-001"
+    assert "pr-target.yml" in f["title"]
+    assert "release.yml" in f["title"]
+    assert "publish" in f["title"]
+    assert "exact key" in f["evidence"]
+    assert f["location"] == "release.yml::publish::step[0]"
+
+
+def test_cache_poisoning_different_keys_safe():
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target", [_save("deps-a")]),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}},
+                                 [_restore("deps-b")], job="publish"),
+    }
+    assert _poison_findings(docs) == []
+
+
+def test_cache_poisoning_both_trusted_workflows_safe():
+    docs = {
+        "main.yml": _cache_wf("push", [_save(KEY)]),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}}, [_restore(KEY)],
+                                 job="publish"),
+    }
+    assert _poison_findings(docs) == []
+
+
+def test_cache_poisoning_pull_request_writer_is_not_untrusted():
+    # Forks cannot write the base branch's cache from a pull_request run.
+    docs = {
+        "pr.yml": _cache_wf("pull_request", [_save(KEY)]),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}}, [_restore(KEY)],
+                                 job="publish"),
+    }
+    assert _poison_findings(docs) == []
+
+
+def test_cache_poisoning_read_before_write_safe():
+    steps = [_restore(KEY), _save(KEY)]
+    docs = {"wf.yml": _cache_wf("pull_request_target", steps,
+                               environment="production")}
+    assert _poison_findings(docs) == []
+
+
+def test_cache_poisoning_same_job_write_then_read_flagged():
+    steps = [_save(KEY), _restore(KEY)]
+    docs = {"wf.yml": _cache_wf("pull_request_target", steps,
+                               environment="production")}
+    findings = _poison_findings(docs)
+    assert len(findings) == 1
+    assert findings[0]["title"].count("wf.yml") == 2
+
+
+def test_cache_poisoning_same_workflow_other_job_flagged():
+    doc = {
+        "on": "pull_request_target",
+        "jobs": {
+            "warm": {"runs-on": "ubuntu-latest", "steps": [_save(KEY)]},
+            "publish": {"runs-on": "ubuntu-latest",
+                        "environment": "production",
+                        "steps": [_restore(KEY)]},
+        },
+    }
+    findings = _poison_findings({"wf.yml": doc})
+    assert len(findings) == 1
+    assert "wf.yml::warm" in findings[0]["title"]
+    assert "wf.yml::publish" in findings[0]["title"]
+
+
+def test_cache_poisoning_prefix_overlap_flagged():
+    # Only reader-prefix-of-writer restores: the requested key is looked up
+    # exactly, then cached keys that start with it.
+    for writer_key, reader_key in (
+        ("deps-linux-x64", "deps-"),
+        ("deps-${{ hashFiles('lock') }}", "deps-"),
+        ("deps-${{ hashFiles('lock') }}-linux", "deps-${{ hashFiles('lock') }}"),
+    ):
+        docs = {
+            "pr-target.yml": _cache_wf("pull_request_target", [_save(writer_key)]),
+            "release.yml": _cache_wf({"push": {"tags": ["v*"]}},
+                                     [_restore(reader_key)], job="publish"),
+        }
+        findings = _poison_findings(docs)
+        assert len(findings) == 1, (writer_key, reader_key)
+        assert "key prefix" in findings[0]["evidence"], (writer_key, reader_key)
+
+
+def test_cache_poisoning_writer_shorter_prefix_not_flagged():
+    # Restoring "deps-linux-x64" never reaches a cached "deps-" entry: the
+    # prefix search goes reader -> writer, not writer -> reader.
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target", [_save("deps-")]),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}},
+                                 [_restore("deps-linux-x64")], job="publish"),
+    }
+    assert _poison_findings(docs) == []
+
+
+def test_cache_poisoning_prefix_cut_inside_expression_rejected():
+    # Without the guard this is a prefix match ("deps-${{ hash" starts
+    # "deps-${{ hashFiles('a') }}"); the requested key is not a meaningful
+    # prefix because it cuts an expression short.
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target",
+                                   [_save("deps-${{ hashFiles('a') }}")]),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}},
+                                 [_restore("deps-${{ hash")], job="publish"),
+    }
+    assert _poison_findings(docs) == []
+    assert pipewatch._cache_prefix_of(
+        "deps-${{ hash", "deps-${{ hashFiles('a') }}") is False
+
+
+def test_cache_poisoning_same_key_different_static_paths_safe():
+    # The cache version is derived from the paths: same key, different paths
+    # cannot restore each other.
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target", [_save(KEY)]),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}}, [
+            {"uses": "actions/cache/restore@v4",
+             "with": {"path": "dist/", "key": KEY}}], job="publish"),
+    }
+    assert _poison_findings(docs) == []
+
+
+def test_cache_poisoning_same_key_equivalent_paths_flagged():
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target", [
+            {"uses": "actions/cache/save@v4",
+             "with": {"path": "${{ github.workspace }}/.npm", "key": KEY}}]),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}}, [
+            {"uses": "actions/cache/restore@v4",
+             "with": {"path": ".npm", "key": KEY}}], job="publish"),
+    }
+    assert len(_poison_findings(docs)) == 1
+
+
+def test_cache_poisoning_unknown_path_stays_conservative():
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target", [
+            {"uses": "actions/cache/save@v4",
+             "with": {"path": "${{ inputs.dir }}", "key": KEY}}]),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}}, [
+            {"uses": "actions/cache/restore@v4",
+             "with": {"path": "dist/", "key": KEY}}], job="publish"),
+    }
+    assert len(_poison_findings(docs)) == 1
+
+
+def test_cache_poisoning_keys_are_case_sensitive():
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target", [_save("Deps-Linux")]),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}},
+                                 [_restore("deps-linux")], job="publish"),
+    }
+    assert _poison_findings(docs) == []
+
+
+def test_cache_poisoning_restore_keys_cap():
+    # 20 restore-keys are analyzed; the 21st (the only match) is dropped.
+    keys = "\n".join([f"other-{i}" for i in range(20)] + ["deps-linux-"])
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target",
+                                   [_save("deps-linux-abc")]),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}},
+                                 [_restore("no-match", restore_keys=keys)],
+                                 job="publish"),
+    }
+    assert _poison_findings(docs) == []
+
+
+def test_cache_poisoning_key_length_cap():
+    # GitHub rejects keys over 512 chars. The boundary is written literally
+    # (and the constant pinned) so raising the cap cannot silently pass.
+    assert pipewatch._MAX_CACHE_KEY_CHARS == 512
+    max_key = "a" * 512
+    over_key = "a" * 513
+
+    def docs(writer_key, reader_key):
+        return {
+            "pr-target.yml": _cache_wf("pull_request_target",
+                                       [_save(writer_key)]),
+            "release.yml": _cache_wf({"push": {"tags": ["v*"]}},
+                                     [_restore(reader_key)], job="publish"),
+        }
+
+    assert len(_poison_findings(docs(max_key, max_key))) == 1
+    assert _poison_findings(docs(over_key, max_key)) == []
+    assert _poison_findings(docs(max_key, over_key)) == []
+
+
+def test_cache_poisoning_findings_cap():
+    writers = [_save(f"deps-{i:03d}") for i in range(101)]
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target", writers),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}},
+                                 [_restore("deps-")], job="publish"),
+    }
+    findings = _poison_findings(docs)
+    assert len(findings) == 100
+    assert "finding cap 100" in findings[-1]["evidence"]
+
+
+def test_cache_poisoning_ops_cap_emits_coverage_gap():
+    flood = [{"uses": "actions/cache/restore@v4",
+              "with": {"path": "~/.npm", "key": f"flood-{i}"}}
+             for i in range(pipewatch._MAX_CACHE_OPS)]
+    docs = {
+        "a-flood.yml": _cache_wf("pull_request_target", flood),
+        "z-poison.yml": _cache_wf("pull_request_target", [_save(KEY)]),
+        "z-release.yml": _cache_wf({"push": {"tags": ["v*"]}},
+                                   [_restore(KEY)], job="publish"),
+    }
+    findings = _poison_findings(docs)
+    assert [f["id"] for f in findings] == ["PW-CACHE-000"]
+    assert findings[0]["category"] == "coverage-gap"
+    assert findings[0]["non_scored"] is True
+    assert "truncated" in findings[0]["title"].lower()
+
+
+def test_cache_poisoning_cache_mode_read_at_workflow_level_suppresses():
+    docs = {
+        "pr-target.yml": {**_cache_wf("pull_request_target", [_save(KEY)]),
+                          "cache-mode": "read"},
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}}, [_restore(KEY)],
+                                 job="publish"),
+    }
+    assert _poison_findings(docs) == []
+
+
+def test_cache_poisoning_cache_mode_none_at_job_level_suppresses():
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target", [_save(KEY)]),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}}, [_restore(KEY)],
+                                 job="publish"),
+    }
+    docs["pr-target.yml"]["jobs"]["build"]["cache-mode"] = "none"
+    assert _poison_findings(docs) == []
+
+
+def test_cache_poisoning_job_cache_mode_overrides_workflow_read():
+    docs = {
+        "pr-target.yml": {**_cache_wf("pull_request_target", [_save(KEY)]),
+                          "cache-mode": "read"},
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}}, [_restore(KEY)],
+                                 job="publish"),
+    }
+    docs["pr-target.yml"]["jobs"]["build"]["cache-mode"] = "write"
+    findings = _poison_findings(docs)
+    assert len(findings) == 1
+    assert "cache-mode=write" in findings[0]["evidence"]
+
+
+def test_cache_poisoning_cache_mode_write_only_flags():
+    docs = {
+        "pr-target.yml": {**_cache_wf("pull_request_target", [_save(KEY)]),
+                          "cache-mode": "write-only"},
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}}, [_restore(KEY)],
+                                 job="publish"),
+    }
+    assert len(_poison_findings(docs)) == 1
+
+
+def test_cache_poisoning_unresolved_cache_mode_is_conservative():
+    docs = {
+        "pr-target.yml": {**_cache_wf("pull_request_target", [_save(KEY)]),
+                          "cache-mode": "${{ inputs.mode }}"},
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}}, [_restore(KEY)],
+                                 job="publish"),
+    }
+    assert len(_poison_findings(docs)) == 1
+
+
+@pytest.mark.parametrize("trigger", [
+    "pull_request_target", "workflow_run", "issue_comment", "issues",
+    "discussion", "discussion_comment"])
+def test_cache_poisoning_each_untrusted_trigger(trigger):
+    docs = {
+        "src.yml": _cache_wf(trigger, [_save(KEY)]),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}}, [_restore(KEY)],
+                                 job="publish"),
+    }
+    assert len(_poison_findings(docs)) == 1, trigger
+
+
+@pytest.mark.parametrize("trigger", [
+    "push", "pull_request", "workflow_dispatch", "schedule", "release",
+    "repository_dispatch"])
+def test_cache_poisoning_trusted_triggers_are_not_writers(trigger):
+    docs = {
+        "src.yml": _cache_wf(trigger, [_save(KEY)]),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}}, [_restore(KEY)],
+                                 job="publish"),
+    }
+    assert _poison_findings(docs) == [], trigger
+
+
+def test_cache_poisoning_permission_privilege_flagged():
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target", [_save(KEY)]),
+        "ci.yml": _cache_wf("workflow_dispatch", [_restore(KEY)],
+                            permissions={"contents": "write"}, name="ci"),
+    }
+    findings = _poison_findings(docs)
+    assert len(findings) == 1
+    assert "write permissions: contents" in findings[0]["evidence"]
+
+
+def test_cache_poisoning_tag_push_privilege_flagged():
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target", [_save(KEY)]),
+        "ci.yml": _cache_wf({"push": {"tags": ["v*"]}}, [_restore(KEY)],
+                            permissions={"contents": "read"}, name="ci"),
+    }
+    findings = _poison_findings(docs)
+    assert len(findings) == 1
+    assert "tag push trigger" in findings[0]["evidence"]
+
+
+def test_cache_poisoning_release_trigger_privilege_flagged():
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target", [_save(KEY)]),
+        "ci.yml": _cache_wf("release", [_restore(KEY)],
+                            permissions={"contents": "read"}, name="ci"),
+    }
+    findings = _poison_findings(docs)
+    assert len(findings) == 1
+    assert "release trigger" in findings[0]["evidence"]
+
+
+def test_cache_poisoning_publish_job_name_privilege_flagged():
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target", [_save(KEY)]),
+        "ci.yml": _cache_wf("workflow_dispatch", [_restore(KEY)],
+                            permissions={"contents": "read"}, job="publish",
+                            name="ci"),
+    }
+    findings = _poison_findings(docs)
+    assert len(findings) == 1
+    assert "release/publish/deploy name: publish" in findings[0]["evidence"]
+
+
+def test_cache_poisoning_restore_key_overlap_flagged():
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target",
+                                   [_save("deps-linux-abc123")]),
+        "release.yml": _cache_wf(
+            {"push": {"tags": ["v*"]}},
+            [_restore("deps-other", restore_keys="deps-windows-\ndeps-linux-")],
+            job="publish"),
+    }
+    findings = _poison_findings(docs)
+    assert len(findings) == 1
+    assert "restore-key" in findings[0]["evidence"]
+    assert "deps-linux-" in findings[0]["evidence"]
+
+
+def test_cache_poisoning_restore_key_list_shape():
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target",
+                                   [_save("deps-linux-abc123")]),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}},
+                                 [_restore("k", restore_keys=["deps-linux-"])],
+                                 job="publish"),
+    }
+    assert len(_poison_findings(docs)) == 1
+
+
+def test_cache_poisoning_dynamic_keys():
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target",
+                                   [_save("${{ github.ref }}")]),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}},
+                                 [_restore("${{  github.ref  }}")],
+                                 job="publish"),
+    }
+    assert len(_poison_findings(docs)) == 1
+    docs["release.yml"] = _cache_wf({"push": {"tags": ["v*"]}},
+                                    [_restore("${{ github.head_ref }}")],
+                                    job="publish")
+    assert _poison_findings(docs) == []
+
+
+def test_cache_poisoning_setup_cache_keys():
+    def setup(action, cache):
+        return {"uses": action, "with": {"cache": cache}}
+
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target",
+                                   [setup("actions/setup-node@v4", "npm")]),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}},
+                                 [setup("actions/setup-node@v4", "npm")],
+                                 job="publish"),
+    }
+    findings = _poison_findings(docs)
+    assert len(findings) == 1
+    assert "implicit setup-cache key" in findings[0]["evidence"]
+    # Different package manager or different setup action cannot be matched.
+    for action, cache in (("actions/setup-node@v4", "yarn"),
+                          ("actions/setup-python@v5", "npm")):
+        docs["release.yml"] = _cache_wf(
+            {"push": {"tags": ["v*"]}}, [setup(action, cache)], job="publish")
+        assert _poison_findings(docs) == [], (action, cache)
+
+
+def test_cache_poisoning_setup_without_cache_is_ignored():
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target", [
+            {"uses": "actions/setup-node@v4", "with": {"node-version": "20"}}]),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}}, [
+            {"uses": "actions/setup-node@v4", "with": {"node-version": "20"}}],
+            job="publish"),
+    }
+    assert _poison_findings(docs) == []
+
+
+def test_cache_poisoning_lookup_only_is_not_a_writer():
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target", [
+            {"uses": "actions/cache@v4",
+             "with": {"path": "~/.npm", "key": KEY, "lookup-only": True}}]),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}}, [_restore(KEY)],
+                                 job="publish"),
+    }
+    assert _poison_findings(docs) == []
+
+
+def test_cache_poisoning_plain_cache_step_is_a_writer():
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target", [
+            {"uses": "actions/cache@v4", "with": {"path": "~/.npm", "key": KEY}}]),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}}, [_restore(KEY)],
+                                 job="publish"),
+    }
+    assert len(_poison_findings(docs)) == 1
+
+
+def test_cache_poisoning_if_false_steps_skipped():
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target",
+                                   [{**_save(KEY), "if": "false"}]),
+        "release.yml": _cache_wf({"push": {"tags": ["v*"]}},
+                                 [{**_restore(KEY), "if": "${{ false }}"}],
+                                 job="publish"),
+    }
+    assert _poison_findings(docs) == []
+
+
+def test_cache_poisoning_reader_needs_privilege():
+    # push to a feature branch, read-only permissions, generic name: the
+    # cache read is not in a privileged context.
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target", [_save(KEY)]),
+        "ci.yml": _cache_wf({"push": {"branches": ["feature"]}}, [_restore(KEY)],
+                            permissions={"contents": "read"}, name="ci"),
+    }
+    assert _poison_findings(docs) == []
+
+
+def test_cache_poisoning_push_to_main_is_privileged():
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target", [_save(KEY)]),
+        "ci.yml": _cache_wf({"push": {"branches": ["main"]}}, [_restore(KEY)],
+                            permissions={"contents": "read"}, name="ci"),
+    }
+    assert len(_poison_findings(docs)) == 1
+
+
+def test_cache_poisoning_job_permissions_override_workflow():
+    docs = {
+        "pr-target.yml": _cache_wf("pull_request_target", [_save(KEY)]),
+        "ci.yml": _cache_wf(
+            {"workflow_dispatch": {}}, [_restore(KEY)],
+            permissions={"contents": "write"},
+            job="j", name="ci"),
+    }
+    docs["ci.yml"]["jobs"]["j"]["permissions"] = {"contents": "read"}
+    assert _poison_findings(docs) == []
+
+
+def test_cache_poisoning_deterministic_ordering():
+    docs = {
+        "z-writer.yml": _cache_wf("pull_request_target", [_save(KEY)]),
+        "a-release.yml": _cache_wf({"push": {"tags": ["v*"]}},
+                                   [_restore(KEY)], job="publish"),
+    }
+    forward = _poison_findings(docs)
+    backward = _poison_findings(dict(reversed(list(docs.items()))))
+    assert [(f["id"], f["title"], f["evidence"]) for f in forward] == \
+        [(f["id"], f["title"], f["evidence"]) for f in backward]
+    assert forward[0]["location"].startswith("a-release.yml::publish")

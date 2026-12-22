@@ -920,6 +920,161 @@ through the guarded opener. Mutation-checked: `build_opener()` alone and
 `scripts/gate_report.py` on this repo; the seven wiring mutations above
 were each confirmed to turn a test red in a throwaway copy.
 
+---
+
+## Addendum 11 (Dec 22 2026) — PW-I4: cache poisoning across workflows
+
+New static check `_check_cache_poisoning`, emitted as `PW-CACHE-NNN`,
+severity `HIGH`, category `artifact-integrity`.
+
+### Category (taxonomy is controller-owned)
+
+`artifact-integrity` is registered, but its `used_by` lists only `molt`
+(same state PW-I1 recorded). The vendored `categories.json` was **not**
+edited; the upstream change to request is adding `pipewatch` to that
+slug's `used_by`. A separate slug for cache poisoning would be a taxonomy
+proposal, not a code dependency.
+
+### Rule semantics
+
+A finding requires a **write** from an untrusted trigger and a **read**
+in a privileged context that can restore the same entry.
+
+- **Writers:** `actions/cache` (saves in its post step; `lookup-only:
+  true` makes it a pure read), `actions/cache/save`, and `actions/setup-*`
+  with a cache input enabled.
+- **Readers:** `actions/cache`, `actions/cache/restore`, and the same
+  `actions/setup-*` cache.
+- **Untrusted write triggers:** `pull_request_target`, `workflow_run`,
+  `issue_comment`, `issues`, `discussion`, `discussion_comment`. These run
+  in the base repository context, so their caches share the base scope
+  with release/deploy runs.
+- **cache-mode:** read at job level, then workflow level. An explicit
+  `read` or `none` makes the default-branch cache read-only for the run,
+  so it is not counted as a writer; `write`/`write-only` counts.
+  **Absence still counts as write-capable**, deliberately: pipewatch
+  cannot see the repository's cache settings or the Actions cache service
+  version, the platform default was historically writable, and a scanner
+  must not go silent just because a control is not spelled out in the
+  workflow. An unresolved expression (`${{ inputs.mode }}`) is treated
+  like absence (conservative). This is a static approximation: whether
+  the hosted service would accept the write is not knowable offline.
+- **Privileged read:** any of a release/publish/deploy-like job or
+  workflow name, an `environment:`-gated job, a `release` trigger, a tag
+  push, a push that can hit the default/release branch, or effective
+  (job-over-workflow) write permissions. Job-level `permissions:`
+  overrides workflow-level, as in GitHub.
+
+### Judgment calls
+
+- **`pull_request` is not an untrusted writer.** GitHub scopes a fork
+  PR's cache to the PR merge ref; it cannot write the base branch's
+  cache. It can still *read* base caches, so it could appear as a reader
+  only if the job is also privileged.
+- **`workflow_dispatch` is trusted.** Only users with repository write
+  access can dispatch it. The same applies to `push`, `schedule`,
+  `repository_dispatch` and `release`.
+- **Missing `permissions:` is not treated as privileged.** The effective
+  token then depends on repository settings; that condition is already a
+  `permission-misconfig` finding. Explicit write scopes are required.
+- **`setup-*` keys are implicit.** The real key hashes the dependency
+  file, which is not statically knowable. The identity used is
+  `setup-cache:<action>:<cache value>`, so only the same setup action with
+  the same package-manager input can match on both sides. An explicit
+  `actions/cache` key never matches an implicit setup key.
+- **Key matching:** exact normalized key; reader-prefix-of-writer
+  (`deps-` as the reader restores `deps-linux-<hash>`); and reader
+  `restore-keys` as a prefix of the writer's saved key. A restore tries the
+  exact key, then cached keys that START WITH the requested key, then
+  restore-keys -- so the writer-shorter direction (`deps-` cached,
+  `deps-linux-x64` requested) is not restorable and is not flagged. The
+  writer's own `restore-keys` are ignored: they affect what it restored,
+  not what it saved.
+- **Cache version (paths):** `actions/cache` derives the version from the
+  path set (and compression), so equal keys with different paths cannot
+  restore each other. When both sides' `with.path` entries are fully
+  static, disjoint path identities suppress the match; any expression
+  `_path_kind` cannot classify leaves the identity unknown and the key
+  match stands. `${{ github.workspace }}/x` and `x` are the same identity
+  (the workspace root is the working directory); home/absolute/runner-temp
+  paths stay distinct. A partial overlap is treated as restorable
+  (conservative) even though the literal version hash could still differ.
+- **Expression normalization:** `${{ ... }}` bodies are whitespace-
+  collapsed and otherwise compared verbatim. Contexts are not lowercased
+  and `hashFiles` arguments are not rewritten, so differing text never
+  matches. A fully dynamic key (`${{ github.ref }}`) therefore only matches
+  the same expression text; a cut inside an expression is never a usable
+  prefix.
+- **Ordering:** in the same job, the read must come after the write
+  (`actions/cache`'s post-step save is approximated by step order). Across
+  jobs or workflows nothing is ordered -- a write in one workflow can
+  poison a later run of another.
+- **Same-workflow:** kept, but secondary. A write and a read in one
+  untrusted workflow are reported when the reader is privileged and the
+  read runs after the write (or in another job).
+- **Dedupe:** one finding per (writer step, reader step), merging every
+  matching key/restore-key reason. `PW-ART-*` and `PW-CACHE-*` are distinct
+  facts (credential capture vs. trust-boundary crossing) and can both
+  reference the same cache step.
+- **Deterministic and bounded:** documents are walked sorted by path;
+  matches are sorted by (reader file/job/step, writer file/job/step) before
+  IDs are assigned. Caps: 500 cache operations -- reaching the cap emits a
+  non-scored `coverage-gap` finding (`PW-CACHE-000`) so truncation is
+  never a silent clean result -- 100 findings (with a truncation note),
+  512-char keys (GitHub's own limit; longer keys are skipped, not
+  truncated), 20 restore-keys per step. There is no separate pair cap:
+  500 operations bound the comparison at 62,500 writer/reader pairs. The
+  `_STEP_FIELDS`/`hash_step()` fingerprint inputs are untouched.
+
+### Residual risks
+
+- GitHub cache scoping is approximated by trigger name; repository or
+  organization settings and future platform changes are not modeled.
+  cache-mode is read only from the workflow/job YAML, not from repository
+  settings, and absence is assumed writable.
+- Cross-workflow ordering is unknowable statically: a write that happens
+  after the read is still reported (except within one job).
+- Prefix matching is deliberately loose (`deps` matches `deps-linux`), so
+  a generic prefix on one side can produce a false positive; a key split
+  across expressions with different-but-equivalent text can produce a
+  false negative. Restricting to the restorable direction removes the
+  opposite false positive at the cost of missing a poisoned entry consumed
+  through an unusual restore-key chain.
+- Path identity is a normalized approximation (globs, brace patterns and
+  symlinked paths are not resolved); disjoint static sets suppress, but a
+  partial overlap may still differ in the literal version hash.
+- `setup-*` matching cannot see the real hash-derived key, so a poisoned
+  setup cache is only linked to the same setup action/package manager.
+- Other cache writers are not modeled: reusable workflows called from an
+  untrusted trigger, composite actions, Docker-layer caching
+  (`docker/build-push-action` gha cache), and `sccache`.
+- A privileged reader with `if:` conditions or manual approvals is still
+  reported; the rule does not evaluate runtime conditions beyond a static
+  `if: false`.
+
+### Version
+
+Stays 0.9.0, following the same convention as PW-I2/PW-I3: features stay
+in the unreleased version until the release cut.
+
+### Verified
+
+`python3 -m pytest -q` (full suite: cross-workflow positive, different
+keys, both trusted, `pull_request` writer, read-before-write, same job and
+same workflow cross-job, each of the six untrusted triggers and six trusted
+ones, reader-prefix directions incl. the non-restorable one, restore-key
+string and list shapes, cut-inside-expression guard, dynamic keys
+same/different, key case sensitivity, path-version same/different/unknown,
+cache-mode read/none/write/write-only/unresolved and job-over-workflow,
+setup-cache same/different, lookup-only, `if: false`, privilege components
+isolated (permission, tag push, release trigger, publish name,
+push-to-main, environment) and job-permission override, restore-key and key
+length caps, findings cap, ops-cap coverage gap, deterministic ordering,
+schema-valid envelope + registered category), `static --help` listing the
+cache-poisoning check, `python3 pipewatch.py audit --json .`
+(0 findings, exit 0) and `python3 scripts/gate_report.py <report.json>`
+(0 blocking) on this repo.
+
 
 
 

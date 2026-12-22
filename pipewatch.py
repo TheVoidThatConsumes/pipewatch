@@ -1612,6 +1612,393 @@ def _check_artifact_credential_leaks(docs: dict[str, dict]) -> list[dict]:
 
 
 
+# ── cache poisoning across workflows (PW-I4) ────────────────────────────────
+# A cache written by a workflow an untrusted actor can trigger lands in the
+# base repository's cache scope, so a trusted workflow running on the base
+# branch can restore the attacker's content. pull_request is deliberately
+# absent: GitHub scopes a fork PR's cache to the PR merge ref, so a fork
+# cannot write the base branch's cache. push/schedule/workflow_dispatch need
+# repository write access (or run only on the default branch), so they are
+# trusted writers.
+_CACHE_UNTRUSTED_TRIGGERS = frozenset({
+    "pull_request_target", "workflow_run", "issue_comment", "issues",
+    "discussion", "discussion_comment",
+})
+_CACHE_RESTORE_RE = re.compile(r"^actions/cache/restore(@[^@]+)?$", re.IGNORECASE)
+_SETUP_CACHE_RE = re.compile(r"^actions/setup-[a-z0-9-]+(@[^@]+)?$", re.IGNORECASE)
+_CACHE_PRIVILEGED_NAME_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:release|publish|deploy|deployment|production)(?:[^a-z0-9]|$)",
+    re.IGNORECASE)
+_CACHE_EXPR_RE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+# Cache modes that make a job's default-branch cache read-only. Anything
+# else (unset, write, write-only, an unresolved expression) is treated as
+# write-capable -- see _effective_cache_mode.
+_CACHE_MODE_READ_ONLY = frozenset({"read", "none"})
+# Bounds: GitHub caps cache keys at 512 chars; every collection is capped so a
+# hostile workflow file cannot amplify the pairwise writer/reader comparison.
+_MAX_CACHE_KEY_CHARS = 512
+_MAX_CACHE_RESTORE_KEYS = 20
+_MAX_CACHE_OPS = 500
+_MAX_CACHE_FINDINGS = 100
+
+
+@dataclass
+class _CacheOp:
+    path: str
+    job: str
+    step_index: int
+    uses: str
+    key: str
+    restore_keys: tuple[str, ...]
+    paths: tuple[str, ...]     # with.path entries, for the cache version
+    implicit: bool            # setup-* cache: key computed by the action itself
+    can_write: bool
+    can_read: bool
+    untrusted_triggers: tuple[str, ...]
+    privilege: tuple[str, ...]
+    cache_mode: str           # effective cache-mode text ('' when unset)
+    cache_write: bool         # whether that mode permits writes
+
+
+def _push_targets_default_branch(config) -> bool:
+    """Whether a push trigger can fire on main/master (or a release branch)."""
+    if not isinstance(config, dict):
+        return True  # bare `on: push` covers every branch
+    branches = config.get("branches")
+    if branches is None:
+        return True  # no branch filter: the default branch is included
+    entries = branches if isinstance(branches, list) else [branches]
+    for entry in entries:
+        text = str(entry).strip().lower()
+        if text in ("main", "master", "*", "**"):
+            return True
+        if text.startswith(("main/", "master/", "release", "hotfix", "prod")):
+            return True
+    return False
+
+
+def _effective_cache_mode(doc, job_def: dict) -> tuple[str, bool]:
+    """(cache-mode text, write-capable) for one job; '' when unset.
+
+    Job-level cache-mode overrides the workflow-level one. An explicit
+    read/none makes the default-branch cache read-only for this job, so an
+    untrusted run cannot write a poisonable entry there. Absence is treated
+    as write-capable (see DECISIONS.md, PW-I4): pipewatch cannot see the
+    repository's cache settings, the platform default was historically
+    writable, and a scanner must not go silent because a control is not
+    spelled out in the workflow. An unresolved expression is conservative
+    too; only an explicit read/none suppresses.
+    """
+    raw = job_def.get("cache-mode")
+    if raw is None:
+        raw = doc.get("cache-mode")
+    if raw is None:
+        return "", True
+    text = " ".join(str(raw).split()).lower()
+    if "${{" in text:
+        return text, True
+    return text, text not in _CACHE_MODE_READ_ONLY
+
+
+def _cache_privilege_reasons(doc, job_name: str, job_def: dict) -> tuple[str, ...]:
+    """Why restoring a poisoned cache in this job is high impact.
+
+    A release/publish/deploy job, an environment-gated job, or a trusted-ref
+    workflow with write permissions can expose publishing credentials or
+    production access to attacker-planted cache content.
+    """
+    reasons: list[str] = []
+    # Job-level permissions override workflow-level ones entirely.
+    perms = (job_def.get("permissions") if job_def.get("permissions") is not None
+             else doc.get("permissions"))
+    if perms == "write-all":
+        reasons.append("write-all permissions")
+    elif isinstance(perms, dict):
+        scopes = _repo_write_scopes(perms)
+        if scopes:
+            reasons.append(f"write permissions: {','.join(scopes)}")
+    if job_def.get("environment") is not None:
+        reasons.append("environment-gated job")
+    triggers = _get_triggers(doc)
+    if "release" in triggers:
+        reasons.append("release trigger")
+    push = triggers.get("push")
+    if isinstance(push, dict) and push.get("tags"):
+        reasons.append("tag push trigger")
+    elif "push" in triggers and _push_targets_default_branch(push):
+        reasons.append("push to default/release branch")
+    name = _as_str(doc.get("name"))
+    for label in (job_name, name):
+        if label and _CACHE_PRIVILEGED_NAME_RE.search(label):
+            reasons.append(f"release/publish/deploy name: {label}")
+            break
+    return tuple(reasons)
+
+
+def _cache_key_inputs(step: dict) -> tuple[str, tuple[str, ...]]:
+    """(key, restore-keys) of a cache step, bounded and safely shaped."""
+    with_block = _as_dict(step.get("with"))
+    key = _as_str(with_block.get("key")).strip()
+    if len(key) > _MAX_CACHE_KEY_CHARS:
+        key = ""  # GitHub rejects it too; never let it amplify comparisons
+    raw = with_block.get("restore-keys")
+    entries = ([_as_str(x) for x in raw] if isinstance(raw, list)
+               else _as_str(raw).splitlines())
+    # Over-long entries are skipped (never truncated: a truncated key could
+    # match something the real one would not).
+    restore = tuple(
+        e.strip() for e in entries
+        if e.strip() and len(e.strip()) <= _MAX_CACHE_KEY_CHARS
+    )[:_MAX_CACHE_RESTORE_KEYS]
+    return key, restore
+
+
+def _setup_cache_key(step: dict) -> Optional[str]:
+    """Implicit cache key of a setup-* action with caching enabled.
+
+    The real key is derived from the dependency file's hash, which is not
+    statically knowable. The identity used here is the action plus the cache
+    input (package manager), so only the same setup action on both sides can
+    ever match -- see DECISIONS.md (PW-I4).
+    """
+    uses = _as_str(step.get("uses")).strip()
+    if not _SETUP_CACHE_RE.match(uses):
+        return None
+    raw = _as_dict(step.get("with")).get("cache")
+    if raw is None or raw is False:
+        return None
+    if isinstance(raw, str):
+        text = " ".join(raw.split())
+        if not text or text.lower() == "false":
+            return None
+        value = text
+    elif raw is True:
+        value = ""
+    else:
+        value = str(raw)
+    action = uses.split("@", 1)[0].lower()
+    return f"setup-cache:{action}:{value}"
+
+
+def _cache_ops_for_step(path: str, job: str, idx: int, step: dict,
+                        untrusted: tuple[str, ...],
+                        privilege: tuple[str, ...],
+                        cache_mode: str, cache_write: bool) -> list[_CacheOp]:
+    """Cache read/write operations of one step ([] when it is not a cache step)."""
+    uses = _as_str(step.get("uses")).strip()
+    ops: list[_CacheOp] = []
+    key, restore = _cache_key_inputs(step)
+    paths = tuple(_path_entries(step))
+    can_write = can_read = False
+    implicit = False
+    if _CACHE_SAVE_RE.match(uses):
+        can_write = True
+    elif _CACHE_RESTORE_RE.match(uses):
+        can_read = True
+    elif _CACHE_RE.match(uses):
+        # actions/cache restores in its main step and saves in its post step;
+        # lookup-only turns it into a pure restore.
+        can_read = True
+        can_write = not _input_true(_as_dict(step.get("with")).get("lookup-only"))
+    else:
+        implicit_key = _setup_cache_key(step)
+        if implicit_key is None:
+            return []
+        return [_CacheOp(
+            path=path, job=job, step_index=idx, uses=uses, key=implicit_key,
+            restore_keys=(), paths=paths, implicit=True,
+            can_write=True, can_read=True, untrusted_triggers=untrusted,
+            privilege=privilege, cache_mode=cache_mode, cache_write=cache_write)]
+    if not key:
+        return []  # a cache step without a usable key cannot match anything
+    ops.append(_CacheOp(
+        path=path, job=job, step_index=idx, uses=uses, key=key,
+        restore_keys=restore, paths=paths, implicit=implicit,
+        can_write=can_write, can_read=can_read, untrusted_triggers=untrusted,
+        privilege=privilege, cache_mode=cache_mode, cache_write=cache_write))
+    return ops
+
+
+def _cache_expr_normalize(text: str) -> str:
+    """Canonical key text: literals verbatim, ${{ ... }} whitespace-collapsed.
+
+    Contexts are not lowercased and hash inputs are not rewritten: differing
+    expression text means "cannot prove they are the same" and never matches.
+    """
+    def repl(m: "re.Match") -> str:
+        return "${{" + " ".join(m.group(1).split()) + "}}"
+    return _CACHE_EXPR_RE.sub(repl, text.strip())
+
+
+def _cache_prefix_of(short: str, long: str) -> bool:
+    """short is a usable prefix of long (cache restore-key semantics)."""
+    if not short or not long:
+        return False
+    if short == long:
+        return True
+    if not long.startswith(short):
+        return False
+    # A cut inside ${{ ... }} is not a meaningful key prefix.
+    return short.rfind("${{") <= short.rfind("}}")
+
+
+def _cache_path_identity(op: _CacheOp) -> Optional[frozenset[str]]:
+    """Static identity of the cache path set, or None when not fully static.
+
+    actions/cache derives a cache version from the paths (and the compression
+    tool), so entries with the same key but different paths cannot restore
+    each other. Only compared when both sides are fully static; any expression
+    that _path_kind cannot classify leaves the identity unknown (conservative:
+    the keys are still matched).
+    """
+    if not op.paths:
+        return None
+    out = set()
+    for entry in op.paths:
+        kind, rel = _path_kind(entry)
+        if kind == "unknown":
+            return None
+        if kind == "workspace":
+            kind = "relative"  # the workspace root is the job's working directory
+        out.add(f"{kind}:{rel}")
+    return frozenset(out)
+
+
+def _cache_match(writer: _CacheOp, reader: _CacheOp) -> list[str]:
+    """Ways the reader can restore the writer's entry ([] when it cannot)."""
+    writer_paths = _cache_path_identity(writer)
+    reader_paths = _cache_path_identity(reader)
+    if (writer_paths is not None and reader_paths is not None
+            and writer_paths.isdisjoint(reader_paths)):
+        return []  # different path-derived cache version: no restore
+    reasons: list[str] = []
+    if writer.implicit or reader.implicit:
+        if writer.implicit and reader.implicit and writer.key == reader.key:
+            reasons.append("implicit setup-cache key")
+        return reasons
+    wk = _cache_expr_normalize(writer.key)
+    rk = _cache_expr_normalize(reader.key)
+    if wk == rk:
+        reasons.append("exact key")
+    elif _cache_prefix_of(rk, wk):
+        # A restore tries the exact key, then cached keys that START WITH the
+        # requested key; the reverse (writer's key shorter) is not restorable.
+        reasons.append("key prefix")
+    for restore in reader.restore_keys:
+        if _cache_prefix_of(_cache_expr_normalize(restore), wk):
+            reasons.append(f"restore-key '{restore[:80]}'")
+    return reasons
+
+
+def _check_cache_poisoning(docs: dict[str, dict]) -> list[dict]:
+    """Flag caches written by untrusted-trigger workflows and restored by a
+    privileged one (release/publish/deploy, environment-gated, or a trusted
+    ref with write permissions).
+
+    Cross-workflow is the primary case; a write and a read in the same
+    workflow are also reported when the read runs after the write (or in
+    another job). One finding per (writer step, reader step), with every
+    matching key/restore-key reason merged into its evidence.
+    """
+    ops: list[_CacheOp] = []
+    truncated = False
+    for path in sorted(docs):
+        doc = docs[path]
+        triggers = _get_triggers(doc)
+        untrusted = tuple(sorted(
+            t for t in triggers if t in _CACHE_UNTRUSTED_TRIGGERS))
+        for job_name, job_def in _iter_jobs(doc):
+            privilege = _cache_privilege_reasons(doc, job_name, job_def)
+            cache_mode, cache_write = _effective_cache_mode(doc, job_def)
+            for idx, step in _iter_steps(job_def):
+                if _step_if_false(step):
+                    continue
+                ops.extend(_cache_ops_for_step(
+                    path, job_name, idx, step, untrusted, privilege,
+                    cache_mode, cache_write))
+                if len(ops) >= _MAX_CACHE_OPS:
+                    truncated = True
+                    break
+            if len(ops) >= _MAX_CACHE_OPS:
+                break
+        if len(ops) >= _MAX_CACHE_OPS:
+            break
+
+    writers = [o for o in ops
+               if o.can_write and o.untrusted_triggers and o.cache_write]
+    readers = [o for o in ops if o.can_read and o.privilege]
+    pairs: dict[tuple, dict] = {}
+    for writer in writers:
+        for reader in readers:
+            if (writer.path == reader.path and writer.job == reader.job
+                    and reader.step_index <= writer.step_index):
+                continue  # the read runs before the write: nothing to poison
+            reasons = _cache_match(writer, reader)
+            if not reasons:
+                continue
+            ident = (reader.path, reader.job, reader.step_index,
+                     writer.path, writer.job, writer.step_index)
+            entry = pairs.get(ident)
+            if entry is None:
+                pairs[ident] = {"writer": writer, "reader": reader,
+                                "reasons": set(reasons)}
+            else:
+                entry["reasons"].update(reasons)
+
+    ordered = sorted(
+        pairs.values(),
+        key=lambda e: (e["reader"].path, e["reader"].job, e["reader"].step_index,
+                       e["writer"].path, e["writer"].job, e["writer"].step_index,
+                       tuple(sorted(e["reasons"]))))
+    findings: list[dict] = []
+    for i, entry in enumerate(ordered[:_MAX_CACHE_FINDINGS], 1):
+        writer, reader = entry["writer"], entry["reader"]
+        reasons = sorted(entry["reasons"])
+        untrusted = ", ".join(writer.untrusted_triggers)
+        privileged = "; ".join(reader.privilege)
+        restore_ev = (f"  reader-restore-keys={list(reader.restore_keys)[:10]}"
+                      if reader.restore_keys else "")
+        mode_ev = (f"  cache-mode={writer.cache_mode}"
+                   if writer.cache_mode else "")
+        findings.append(_finding(
+            f"PW-CACHE-{i:03d}", "HIGH", "artifact-integrity",
+            f"Cache poisoning: {writer.path}::{writer.job} can poison "
+            f"{reader.path}::{reader.job}",
+            f"'{writer.path}' job '{writer.job}' step[{writer.step_index}] writes cache "
+            f"key '{writer.key}' while triggered by untrusted input ({untrusted}). "
+            f"'{reader.path}' job '{reader.job}' step[{reader.step_index}] restores the "
+            f"same cache (match: {', '.join(reasons)}) and is privileged ({privileged}). "
+            "Caches written from these triggers live in the base repository's cache "
+            "scope, so a fork PR or commenter can plant files that the privileged job "
+            "then trusts and executes. Use a distinct key namespace per trust level, "
+            "or drop cache restore from privileged jobs.",
+            f"{reader.path}::{reader.job}::step[{reader.step_index}]",
+            f"shared key='{writer.key[:200]}'  match={reasons}  "
+            f"writer={writer.path}::{writer.job}::step[{writer.step_index}] "
+            f"uses={writer.uses}  "
+            f"reader={reader.path}::{reader.job}::step[{reader.step_index}] "
+            f"uses={reader.uses}  untrusted={untrusted}  "
+            f"privileged=[{privileged}]{mode_ev}{restore_ev}",
+        ))
+    if len(ordered) > _MAX_CACHE_FINDINGS:
+        findings[-1]["evidence"] += (
+            f"  (finding cap {_MAX_CACHE_FINDINGS} reached: "
+            f"{len(ordered) - _MAX_CACHE_FINDINGS} more pair(s) not reported)")
+    if truncated:
+        gap = _finding(
+            "PW-CACHE-000", "INFO", "coverage-gap",
+            "Cache-poisoning analysis truncated",
+            f"More than {_MAX_CACHE_OPS} cache operations were found; only the first "
+            f"{_MAX_CACHE_OPS} (workflow files in path order) were analyzed. A "
+            "cache-poisoning pair beyond that bound may be unreported -- treat this "
+            "as reduced visibility, not a clean result.",
+            "", f"cap={_MAX_CACHE_OPS}",
+        )
+        gap["non_scored"] = True
+        findings.append(gap)
+    return findings
+
+
 def static_analysis(repo: Path) -> list[dict]:
     """Run all static checks that don't require a baseline commit."""
     docs = _load_workflow_docs(repo)
@@ -1622,6 +2009,7 @@ def static_analysis(repo: Path) -> list[dict]:
         + _check_self_hosted(docs)
         + _check_workflow_run_chains(docs)
         + _check_artifact_credential_leaks(docs)
+        + _check_cache_poisoning(docs)
     )
 
 
@@ -3414,7 +3802,7 @@ def main():
     _output_args(s)
     s.set_defaults(func=cmd_pin_w)
 
-    s = add("static", "Static analysis: pull_request_target misuse, script injection, permissions, self-hosted runners, workflow_run chains, checkout credential leakage.")
+    s = add("static", "Static analysis: pull_request_target misuse, script injection, permissions, self-hosted runners, workflow_run chains, checkout credential leakage, cache poisoning.")
     _repo_args(s)
     _output_args(s)
     s.set_defaults(func=cmd_static_w)

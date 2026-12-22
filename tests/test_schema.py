@@ -176,3 +176,40 @@ jobs:
     assert art[0]["category"] == "artifact-integrity"
     assert art[0]["category"] in _registered_categories()
     assert art[0]["severity"] == "HIGH"
+
+
+def test_cache_poisoning_finding_is_registered_and_schema_valid(repo):
+    write_workflow(repo, "pr-target.yml", """\
+name: pr-target
+on: pull_request_target
+jobs:
+  warm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache/save@v4
+        with: {path: ~/.npm, key: deps-linux-x64}
+""")
+    write_workflow(repo, "release.yml", """\
+name: release
+on:
+  push:
+    tags: ["v*"]
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/cache/restore@v4
+        with: {path: ~/.npm, key: deps-linux-x64}
+""")
+    res = run_cli("static", "--json", str(repo))
+    assert res.returncode == 1
+    report = json.loads(res.stdout)
+    _validate(report)
+    cache = [f for f in report["findings"] if f["id"].startswith("PW-CACHE-")]
+    assert len(cache) == 1
+    assert cache[0]["category"] == "artifact-integrity"
+    assert cache[0]["category"] in _registered_categories()
+    assert cache[0]["severity"] == "HIGH"
+    assert "pr-target.yml" in cache[0]["title"]
+    assert "release.yml" in cache[0]["title"]
