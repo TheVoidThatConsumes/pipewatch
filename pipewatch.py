@@ -35,7 +35,7 @@ from typing import Optional
 import yaml
 from yaml.events import AliasEvent
 
-__version__ = "0.8.0"
+__version__ = "0.8.1"
 
 _BASELINE_FILE = ".pipewatch_baseline"
 _SNAPSHOT_FILE = ".pipewatch_env_snapshot.json"
@@ -1047,6 +1047,18 @@ def _check_script_injection(docs: dict[str, dict]) -> list[dict]:
     return findings
 
 
+# id-token: write only permits minting an OIDC token; it grants no repository
+# write access and is REQUIRED for PyPI Trusted Publishing / cloud OIDC auth.
+# It is therefore not a "write scope" for permission-misconfig purposes.
+_NON_REPO_WRITE_SCOPES = frozenset({"id-token"})
+
+
+def _repo_write_scopes(perms: dict) -> list[str]:
+    """Write/admin scopes that actually grant repository or API write access."""
+    return sorted(k for k, v in perms.items()
+                  if v in ("write", "admin") and k not in _NON_REPO_WRITE_SCOPES)
+
+
 def _check_permissions(docs: dict[str, dict]) -> list[dict]:
     """Audit top-level and per-job permissions blocks."""
     findings = []
@@ -1073,7 +1085,7 @@ def _check_permissions(docs: dict[str, dict]) -> list[dict]:
                 path,
             ))
         elif isinstance(top_perms, dict):
-            write_scopes = sorted(k for k, v in top_perms.items() if v in ("write", "admin"))
+            write_scopes = _repo_write_scopes(top_perms)
             if write_scopes:
                 findings.append(_finding(
                     f"PW-PERM-{len(findings)+1:03d}", "HIGH",
@@ -1095,7 +1107,7 @@ def _check_permissions(docs: dict[str, dict]) -> list[dict]:
                     f"{path}::{job_name}",
                 ))
             elif isinstance(job_perms, dict):
-                write_scopes = [k for k, v in job_perms.items() if v in ("write", "admin")]
+                write_scopes = _repo_write_scopes(job_perms)
                 if write_scopes:
                     findings.append(_finding(
                         f"PW-PERM-{len(findings)+1:03d}", "HIGH",

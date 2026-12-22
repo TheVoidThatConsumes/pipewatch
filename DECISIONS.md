@@ -483,4 +483,8 @@ format-downgrade checks; the README now says exactly that.
 - `env-diff` never compares fingerprinted values across different salts: it
   emits a warning instead of false drift (new/removed variables and raw
   structural values are still compared).
+- `id-token: write` is not a repository write scope: it only permits minting
+  an OIDC token (required for Trusted Publishing), so it is not reported as
+  `permission-misconfig`. Real scopes (`contents`, `actions`, `packages`, ...)
+  are still flagged at workflow and job level.
 

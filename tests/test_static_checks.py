@@ -23,7 +23,8 @@ def test_top_level_write_permissions_flagged():
     findings = pipewatch._check_permissions(docs)
     high = [f for f in findings if f["severity"] == "HIGH"]
     assert len(high) == 1
-    assert "contents" in high[0]["evidence"] and "id-token" in high[0]["evidence"]
+    assert "contents" in high[0]["evidence"]
+    assert "id-token" not in high[0]["evidence"]
 
 
 def test_top_level_admin_permissions_flagged():
@@ -57,6 +58,64 @@ def test_missing_permissions_block_flagged():
 def test_write_all_flagged():
     docs = _docs({"on": "push", "permissions": "write-all", "jobs": {}})
     assert any(f["severity"] == "HIGH" for f in pipewatch._check_permissions(docs))
+
+
+def test_id_token_write_alone_is_clean():
+    # id-token: write is required for Trusted Publishing / OIDC and grants no
+    # repository write access -- it must not be a permission-misconfig.
+    docs = _docs({
+        "on": "push",
+        "permissions": {"contents": "read", "id-token": "write"},
+        "jobs": {"j": {"runs-on": "ubuntu-latest", "steps": [{"run": "echo"}]}},
+    })
+    assert pipewatch._check_permissions(docs) == []
+
+
+def test_id_token_write_at_job_level_is_clean():
+    docs = _docs({
+        "on": "push",
+        "permissions": {"contents": "read"},
+        "jobs": {"publish": {"permissions": {"contents": "read", "id-token": "write"},
+                             "steps": []}},
+    })
+    assert pipewatch._check_permissions(docs) == []
+
+
+def test_id_token_does_not_mask_contents_write():
+    docs = _docs({
+        "on": "push",
+        "permissions": {"contents": "write", "id-token": "write"},
+        "jobs": {},
+    })
+    high = [f for f in pipewatch._check_permissions(docs) if f["severity"] == "HIGH"]
+    assert len(high) == 1
+    assert "contents" in high[0]["evidence"]
+    assert "id-token" not in high[0]["evidence"]
+
+
+def test_job_override_with_contents_write_still_flagged():
+    docs = _docs({
+        "on": "push",
+        "permissions": {"contents": "read"},
+        "jobs": {"publish": {
+            "permissions": {"contents": "write", "id-token": "write"},
+            "steps": [],
+        }},
+    })
+    high = [f for f in pipewatch._check_permissions(docs) if f["severity"] == "HIGH"]
+    assert len(high) == 1
+    assert "contents" in high[0]["evidence"]
+    assert "id-token" not in high[0]["evidence"]
+
+
+def test_real_release_workflow_permissions_are_clean():
+    from conftest import REPO_ROOT
+    path = REPO_ROOT / ".github" / "workflows" / "release.yml"
+    if not path.exists():
+        pytest.skip("release workflow not present")
+    doc = pipewatch._load_yaml(path.read_text())
+    assert isinstance(doc, dict)
+    assert pipewatch._check_permissions({"release.yml": doc}) == []
 
 
 # ── PW-09 ────────────────────────────────────────────────────────────────────
