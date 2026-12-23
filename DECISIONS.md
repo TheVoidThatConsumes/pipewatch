@@ -2190,3 +2190,85 @@ new tests: `|&` continuation, three background-separator pipe cases, the
 background non-pipe, and backtick evidence), `python3 pipewatch.py audit
 --json .` (0 findings, exit 0) and `python3 scripts/gate_report.py
 <report.json>` (0 blocking) on this repo.
+
+---
+
+## Addendum 23 (Dec 23 2026) — PW-I9: Ed25519 baseline signatures
+
+Detached OpenSSH signatures for `.pipewatch_baseline` (`.pipewatch_baseline.sig`,
+namespace `file`), verified with `ssh-keygen -Y verify` against an
+allowed-signers anchor. `ssh-keygen` is the crypto backend, so no Python
+dependency is added. This is the in-tool check the suite's baseline-trust
+policy (Ed25519 primary, HMAC legacy) reserved as PW-I9.
+
+### Policy (fail closed)
+
+- Signature present + anchor configured: it must verify, else exit 2.
+- Signature present + no anchor: exit 2 (a signature that cannot be checked
+  is not evidence).
+- No signature + anchor: warning; `--require-signature` turns it into exit 2.
+- No signature + no anchor: behavior unchanged (HMAC/plain-text rules as
+  before).
+- Anchor resolution: `--allowed-signers`, then `PIPEWATCH_ALLOWED_SIGNERS`,
+  then `<repo>/.github/allowed_signers` when it exists. An explicitly
+  configured but missing anchor is a loud refusal, not a silent disable.
+  Identity: `--signer-identity`, default the first principal in the anchor.
+- `ssh-keygen` missing while a signature needs checking: explicit refusal
+  (only then -- no signature means no crypto backend needed).
+- The signature path is inspected with `lstat`: a broken symlink, directory
+  or FIFO is refused (a FIFO never blocks because it is refused before open).
+
+### Single read, no TOCTOU
+
+The baseline is read once through `_read_bounded_regular` (lstat ->
+`O_NOFOLLOW`/`O_NONBLOCK` open -> fstat dev+inode comparison -> bounded read;
+64 KiB cap, 16 KiB for the signature, 256 KiB for the anchor). The exact bytes
+that `ssh-keygen` verifies (via stdin for the baseline, private temp files for
+the signature and anchor) are the bytes decoded and parsed afterwards --
+there is no second read an attacker could race.
+
+### HMAC interaction
+
+Without a verified Ed25519 signature, HMAC handling is exactly as before
+(v2 whole-document, v1 deprecated, plain-text refused when the key is set).
+Once Ed25519 verifies, HMAC is advisory: a legacy HMAC that cannot be checked
+because `PIPEWATCH_HMAC_KEY` is unset only warns. A present HMAC that is
+*wrong* while the key is set still exits 2 -- the signature does not excuse a
+failed HMAC. A plain-text baseline with the key set but a verified signature
+warns instead of refusing.
+
+### CLI
+
+`--allowed-signers`, `--signer-identity` and `--require-signature` are on
+`scan`/`audit` (which load the baseline) and accepted on
+`pin-audit`/`static`/`env-diff` for a uniform interface. `pipewatch sign
+FILE [--key PATH]` creates `FILE.sig` with `ssh-keygen -Y sign`; the key path
+defaults to `PIPEWATCH_SIGNING_KEY` then `~/.ssh/id_ed25519`, and key material
+is never read or printed by pipewatch. `save_baseline` removes a stale `.sig`
+(after writing new baseline bytes it can never verify) and says so.
+
+### Known limits
+
+- A signature proves the baseline was signed by an allowed key; it does not
+  add monotonic state, so an older *signed* baseline from an ancestor commit
+  is still replayable by design (same as HMAC). The existing ancestor check
+  and review of baseline changes remain the defense.
+- `ssh-keygen` must be installed where verification runs (it is in the
+  suite's CI image).
+
+### Version
+
+Stays 0.9.0.
+
+### Verified
+
+`python3 -m pytest -q` (703 passed, 1 skipped -- the real-shellcheck test;
+30 new tests in tests/test_baseline_signatures.py covering round-trip,
+tampered file/signature, wrong identity/namespace, replay from another
+baseline, missing anchor, anchor precedence (CLI > env > repo default),
+unsigned-with-anchor warn/require, HMAC v2 and legacy v1, wrong-HMAC,
+Ed25519+HMAC-without-key warning, stale-signature removal on `baseline`,
+missing ssh-keygen, non-regular signature paths, oversized
+baseline/signature, a mid-flight file swap, and no key material in output),
+`python3 pipewatch.py audit --json .` (0 findings, exit 0) and
+`python3 scripts/gate_report.py <report.json>` (0 blocking) on this repo.

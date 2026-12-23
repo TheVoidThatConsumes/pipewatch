@@ -86,11 +86,25 @@ pipewatch audit --verify-shas
 
 Records the current (or a specified) commit as the integrity reference point. Set `PIPEWATCH_HMAC_KEY` to store a signed baseline. If the file is modified to suppress future findings, the HMAC check will fail and the tool will refuse to proceed.
 
-An intentional pipeline edit (including a Dependabot bump of a pinned action SHA) always shows as step-fingerprint drift until the baseline is regenerated after merge: the drift findings on the PR are the gate working. Merge deliberately, then re-run `pipewatch baseline` with the key and commit the refreshed baseline as its own follow-up commit.
+For the stronger, primary integrity signal, create a detached Ed25519 signature with `pipewatch sign .pipewatch_baseline` and commit `.pipewatch_baseline.sig` next to the baseline. When an allowed-signers anchor is configured (`.github/allowed_signers` by default), a present signature must verify or the baseline is refused; a missing one is a warning unless `--require-signature` is used.
+
+An intentional pipeline edit (including a Dependabot bump of a pinned action SHA) always shows as step-fingerprint drift until the baseline is regenerated after merge: the drift findings on the PR are the gate working. Merge deliberately, then re-run `pipewatch baseline` with the key and commit the refreshed baseline as its own follow-up commit. Saving a new baseline removes any stale `.sig` (it can never match the new bytes) and says so; re-sign afterwards.
 
 ```
 pipewatch baseline [--repo PATH] [--commit SHA]
 ```
+
+---
+
+### `sign`
+
+Creates a detached OpenSSH Ed25519 signature (`FILE.sig`, namespace `file`) for a file, normally `.pipewatch_baseline`. The key is only ever passed to `ssh-keygen` by path -- pipewatch never reads, echoes or logs key material.
+
+```
+pipewatch sign .pipewatch_baseline [--key PATH]
+```
+
+`--key` defaults to `PIPEWATCH_SIGNING_KEY`, then `~/.ssh/id_ed25519`. Verification needs `ssh-keygen` (OpenSSH) on `PATH`; it is the only crypto backend and adds no Python dependency.
 
 ---
 
@@ -99,7 +113,7 @@ pipewatch baseline [--repo PATH] [--commit SHA]
 Diffs pipeline files and per-step fingerprints against the baseline commit. Detects both file-level changes (unified diff) and step-level tampering, a step whose `uses`, `run`, `with`, `env`, or `shell` fields change gets flagged even if the surrounding file diff looks normal.
 
 ```
-pipewatch scan [--repo PATH] [--baseline SHA] [--verbose] [--json]
+pipewatch scan [--repo PATH] [--baseline SHA] [--allowed-signers PATH] [--signer-identity PRINCIPAL] [--require-signature] [--verbose] [--json]
 ```
 
 Covers GitHub Actions, GitLab CI, and Jenkinsfile stages.
@@ -177,7 +191,7 @@ pipewatch env-diff BASELINE_SNAPSHOT [--current-snapshot FILE] [--repo PATH] [--
 Full audit in one pass: `scan` + `pin-audit` + `static`. Exits non-zero if any findings exist.
 
 ```
-pipewatch audit [--repo PATH] [--baseline SHA] [--verify-shas] [--token TOKEN] [--shellcheck] [--verbose] [--json]
+pipewatch audit [--repo PATH] [--baseline SHA] [--verify-shas] [--token TOKEN] [--shellcheck] [--allowed-signers PATH] [--signer-identity PRINCIPAL] [--require-signature] [--verbose] [--json]
 ```
 
 ---
@@ -261,6 +275,24 @@ pipewatch audit --json | jq -r '.findings[].title'
 
 ## Tamper-Evident Baselines
 
+### Ed25519 detached signatures (primary)
+
+The baseline can be signed with an Ed25519 key and verified against an allowed-signers file:
+
+```
+pipewatch sign .pipewatch_baseline --key ~/.ssh/id_ed25519
+pipewatch audit --allowed-signers .github/allowed_signers --require-signature --json .
+```
+
+- The signature is `.pipewatch_baseline.sig` (OpenSSH format, namespace `file`), verified with `ssh-keygen -Y verify`.
+- The anchor is `--allowed-signers PATH`, then `PIPEWATCH_ALLOWED_SIGNERS`, then `.github/allowed_signers` when that file exists. The identity is `--signer-identity`, defaulting to the first principal in the anchor.
+- Fail closed: a present signature with no anchor, an unreadable/non-regular signature path (broken symlink, directory, FIFO), a wrong identity or namespace, an oversized file, or a missing `ssh-keygen` all exit 2. A signature that does not verify also exits 2.
+- No signature with an anchor configured is a warning; `--require-signature` turns it into a refusal. No signature and no anchor keeps the old behavior.
+- The baseline and signature are each read once, bounded (64 KiB baseline, 16 KiB signature), through `lstat` + `O_NOFOLLOW` + `fstat` checks. The exact bytes that were verified are the bytes parsed -- no second read, so no TOCTOU window.
+- `ssh-keygen` is the backend; there is no extra Python dependency.
+
+### HMAC-signed baselines (legacy, still supported)
+
 Set `PIPEWATCH_HMAC_KEY` before running `baseline`. The baseline is stored as a signed JSON object:
 
 ```
@@ -283,6 +315,8 @@ If you set `PIPEWATCH_HMAC_KEY` for the first time on a repo that already has an
 
 Store the key in a CI secret, scoped to the step that runs the audit.
 
+When an Ed25519 signature verifies, the HMAC becomes advisory: a legacy HMAC that cannot be checked (no key) only warns, but a present HMAC that is wrong while `PIPEWATCH_HMAC_KEY` is set still fails closed. Without a verified signature, HMAC handling is exactly as before.
+
 ---
 
 ## Exit Codes
@@ -291,7 +325,7 @@ Store the key in a CI secret, scoped to the step that runs the audit.
 |---|---|
 | 0 | No findings at or above `--fail-on` (default `info`: any finding fails). |
 | 1 | Findings at or above `--fail-on`. With `--json` a complete envelope is on stdout. |
-| 2 | Tool error (bad baseline, HMAC/ancestry failure, unreadable input, network failure for `--verify-shas`). No findings envelope. |
+| 2 | Tool error (bad baseline, HMAC/Ed25519 signature or ancestry failure, unreadable input, missing `ssh-keygen` when verification is needed, network failure for `--verify-shas`). No findings envelope. |
 
 `--fail-on {none,info,low,medium,high,critical}` is available on `scan`, `audit`, `pin-audit`, `static` and `env-diff`; `--fail-on high` makes the command exit 0 when only MEDIUM findings exist, while errors still exit 2.
 
@@ -311,11 +345,15 @@ Store the key in a CI secret, scoped to the step that runs the audit.
 
 Use `init-runner` to add runner environment monitoring alongside the audit step.
 
+For a signed baseline, add `--allowed-signers .github/allowed_signers --require-signature` to the audit command and commit `.pipewatch_baseline.sig` next to the baseline. The anchor is public key material; the signing key stays with its holder.
+
 ---
 
 ## Design Decisions
 
 **HMAC-signed baselines** -- tamper-evident storage for the known-good commit reference. The HMAC covers both the commit SHA and the timestamp, so an attacker who can write to the repo cannot forge a modified commit or downgrade a signed baseline to plain text while `PIPEWATCH_HMAC_KEY` is set. At use time the baseline must resolve to a real commit that is an ancestor of HEAD; a baseline from an unrelated history is rejected. Older-ancestor replay is out of scope without external monotonic state.
+
+**Ed25519 is the primary baseline signature** -- the symmetric HMAC can be recomputed by anyone who holds the key, so a detached OpenSSH signature (`.pipewatch_baseline.sig`, namespace `file`) verified against a public allowed-signers anchor is the stronger evidence and the private key never needs to exist in CI. The exact bytes that were signature-verified are the bytes parsed (one bounded read), so there is no window to swap the file between check and use; the signature path itself is refused unless it is a regular file reached without following a symlink. Fail-closed rules: a signature without an anchor, a bad signature, a wrong identity/namespace, or a missing `ssh-keygen` refuses; an anchor without a signature warns unless `--require-signature`. A verified Ed25519 signature makes the legacy HMAC advisory, except that a present HMAC that is wrong while the key is set still fails closed. `ssh-keygen` is the backend, so no Python crypto dependency is added.
 
 **Volatile variable exclusion** -- `snapshot` strips run-specific GitHub variables so that `env-diff` does not generate noise on every comparison. Only structurally stable variables that could indicate environment manipulation are tracked. Non-structural values are salted fingerprints (salt from `PIPEWATCH_HMAC_KEY` or persisted in the snapshot), so a rotated secret still shows up as drift, and the file is 0600 -- secrets are not written in clear text to the snapshot file or the Actions cache.
 

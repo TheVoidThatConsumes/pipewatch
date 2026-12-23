@@ -40,6 +40,15 @@ from yaml.events import AliasEvent
 __version__ = "0.9.0"
 
 _BASELINE_FILE = ".pipewatch_baseline"
+_BASELINE_SIG_FILE = _BASELINE_FILE + ".sig"
+_ALLOWED_SIGNERS_ENV = "PIPEWATCH_ALLOWED_SIGNERS"
+_DEFAULT_ALLOWED_SIGNERS = Path(".github") / "allowed_signers"
+# OpenSSH detached signatures are ASCII-armored and tiny; an allowed-signers
+# file is a few public keys. Both caps are generous but keep a hostile file
+# from being slurped into memory.
+_MAX_SIGNATURE_BYTES = 16_384
+_MAX_ALLOWED_SIGNERS_BYTES = 262_144
+_SIGN_NAMESPACE = "file"
 _SNAPSHOT_FILE = ".pipewatch_env_snapshot.json"
 # Full object name: 40 hex (SHA-1 repos) or 64 hex (SHA-256 repos).
 _SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$", re.IGNORECASE)
@@ -5872,30 +5881,233 @@ def save_baseline(repo: Path, commit: str) -> None:
     else:
         text = commit + "\n"
     _atomic_write_text(repo / _BASELINE_FILE, text)
-
-
-def load_baseline(repo: Path, override: Optional[str]) -> str:
-    if override:
-        return override
-    bf = repo / _BASELINE_FILE
-    if not bf.exists():
-        _die("no baseline set. Run `pipewatch baseline` first.")
-    fd = -1
+    # A new baseline invalidates any old detached signature; keeping it would
+    # guarantee the next load fails verification. Drop it and say so, so the
+    # operator knows to re-sign.
+    sig = repo / _BASELINE_SIG_FILE
     try:
-        fd = os.open(bf, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        sig.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        print(f"warning: could not remove stale signature {sig}: {e.strerror or e}",
+              file=sys.stderr)
+    else:
+        print(f"note: removed stale signature {sig}; re-sign with `pipewatch sign`",
+              file=sys.stderr)
+
+
+def _read_bounded_regular(path: Path, max_bytes: int, label: str) -> bytes:
+    """Read one regular file exactly once, bounded, never following a symlink.
+
+    lstat comes first so a broken symlink, directory or FIFO is refused before
+    any open (a FIFO would otherwise block); O_NOFOLLOW then stops the final
+    component being swapped for a symlink, and the fstat of the open descriptor
+    is compared with the earlier lstat (dev+inode) so an intermediate-directory
+    swap is caught too. At most max_bytes+1 is read, and one byte over the cap
+    is a refusal rather than a truncation.
+    """
+    try:
+        before = path.lstat()
+    except FileNotFoundError:
+        _die(f"{label} {path} does not exist")
+    except OSError as e:
+        _die(f"cannot stat {label} {path}: {e.strerror or e}")
+    if stat.S_ISLNK(before.st_mode):
+        _die(f"{label} {path} is a symlink — refusing to follow it")
+    if not stat.S_ISREG(before.st_mode):
+        _die(f"{label} {path} is not a regular file")
+    if before.st_size > max_bytes:
+        _die(f"{label} {path} is implausibly large (limit {max_bytes} bytes)")
+    fd = -1
+    data = b""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
                      | getattr(os, "O_NONBLOCK", 0))
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            _die(f"baseline file {bf} is not a regular file")
+        after = os.fstat(fd)
+        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+            _die(f"{label} {path} changed while it was being opened")
+        if not stat.S_ISREG(after.st_mode):
+            _die(f"{label} {path} is not a regular file")
         with os.fdopen(fd, "rb") as fh:
             fd = -1
-            raw = fh.read(_MAX_BASELINE_BYTES + 1)
+            data = fh.read(max_bytes + 1)
     except OSError as e:
-        _die(f"cannot read baseline file {bf}: {e.strerror or e}")
+        _die(f"cannot read {label} {path}: {e.strerror or e}")
     finally:
         if fd >= 0:
             os.close(fd)
-    if len(raw) > _MAX_BASELINE_BYTES:
-        _die(f"baseline file {bf} is implausibly large")
+    if len(data) > max_bytes:
+        _die(f"{label} {path} is implausibly large (limit {max_bytes} bytes)")
+    return data
+
+
+def _first_signer_principal(allowed_signers_text: str) -> Optional[str]:
+    """First principal of the first usable allowed_signers line, or None.
+
+    A line is `principal[,principal...] [options] keytype key [comment]`; the
+    principal list is always the first whitespace-separated field. Comments
+    and blank lines are skipped.
+    """
+    for line in allowed_signers_text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        principals = line.split()[0] if line.split() else ""
+        first = principals.split(",")[0].strip()
+        if first:
+            return first
+    return None
+
+
+def _resolve_allowed_signers(repo: Path, explicit: Optional[str]) -> Optional[Path]:
+    """The allowed-signers anchor to use, or None when none is configured.
+
+    Precedence: --allowed-signers, then PIPEWATCH_ALLOWED_SIGNERS, then the
+    repository's .github/allowed_signers when that file exists. An explicitly
+    configured path is returned even when it does not exist, so a typo is a
+    loud refusal instead of silently disabling signature checking.
+    """
+    raw = explicit or os.environ.get(_ALLOWED_SIGNERS_ENV)
+    if raw:
+        return Path(raw).expanduser()
+    default = repo / _DEFAULT_ALLOWED_SIGNERS
+    try:
+        default.lstat()
+    except OSError:
+        return None
+    return default
+
+
+def _read_signature_file(path: Path) -> Optional[bytes]:
+    """The detached signature bytes, or None when absent.
+
+    Presence is decided with lstat, so a broken symlink counts as present and
+    is refused by _read_bounded_regular instead of being treated as "no
+    signature" (which would silently disable the check).
+    """
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        _die(f"cannot stat baseline signature {path}: {e.strerror or e}")
+    return _read_bounded_regular(path, _MAX_SIGNATURE_BYTES, "baseline signature")
+
+
+def _ssh_keygen_path() -> str:
+    exe = shutil.which("ssh-keygen")
+    if not exe:
+        _die(
+            "baseline signature verification requires ssh-keygen, but it was "
+            "not found on PATH. Install OpenSSH or remove the signature."
+        )
+    return exe
+
+
+def _verify_ssh_signature(data: bytes, signature: bytes,
+                          allowed_signers: bytes,
+                          identity: str) -> tuple[bool, str]:
+    """Verify one detached OpenSSH signature over `data`.
+
+    The signed bytes go to ssh-keygen through stdin and the signature/anchor
+    bytes we already read go through private temp files, so nothing is re-read
+    from the repository between verification and parsing (no TOCTOU). Returns
+    (ok, detail) and never raises for a bad signature.
+    """
+    exe = _ssh_keygen_path()
+    tmpdir = tempfile.mkdtemp(prefix="pipewatch-sig-")
+    try:
+        sig_path = Path(tmpdir) / "baseline.sig"
+        signers_path = Path(tmpdir) / "allowed_signers"
+        sig_path.write_bytes(signature)
+        signers_path.write_bytes(allowed_signers)
+        try:
+            r = subprocess.run(
+                [exe, "-Y", "verify", "-f", str(signers_path),
+                 "-I", identity, "-n", _SIGN_NAMESPACE, "-s", str(sig_path)],
+                input=data, capture_output=True, timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            return False, f"could not run ssh-keygen: {e}"
+        if r.returncode == 0:
+            return True, ""
+        detail = (r.stderr or r.stdout or b"").decode("utf-8", "replace").strip()
+        return False, detail[:300] or f"ssh-keygen exited {r.returncode}"
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _check_baseline_signature(
+    repo: Path, bf: Path, raw: bytes, allowed_signers: Optional[str],
+    signer_identity: Optional[str], require_signature: bool,
+) -> bool:
+    """Enforce the Ed25519 baseline policy for one already-read baseline.
+
+    Returns True when a detached signature was verified. Fails closed (exit 2)
+    when a signature exists but no anchor/signer can be resolved, when
+    ssh-keygen is unavailable, or when verification fails. An anchor with no
+    signature warns, or refuses under --require-signature.
+    """
+    sig_path = bf.with_name(bf.name + ".sig")
+    sig = _read_signature_file(sig_path)
+    anchor = _resolve_allowed_signers(repo, allowed_signers)
+    if sig is None:
+        if anchor is None:
+            return False
+        if require_signature:
+            _die(
+                f"baseline {bf} is not signed ({sig_path.name} is missing) and "
+                "--require-signature is set. Create a signature with "
+                "`pipewatch sign`."
+            )
+        print(
+            f"warning: baseline {bf} is not signed ({sig_path.name} is "
+            "missing); an allowed-signers anchor is configured. Use "
+            "--require-signature to refuse unsigned baselines.",
+            file=sys.stderr,
+        )
+        return False
+    if anchor is None:
+        _die(
+            f"baseline signature {sig_path} is present but no allowed-signers "
+            "anchor is configured (use --allowed-signers, set "
+            f"{_ALLOWED_SIGNERS_ENV}, or add {_DEFAULT_ALLOWED_SIGNERS} to the "
+            "repository)"
+        )
+    anchor_bytes = _read_bounded_regular(
+        anchor, _MAX_ALLOWED_SIGNERS_BYTES, "allowed-signers anchor")
+    identity = signer_identity or _first_signer_principal(
+        anchor_bytes.decode("utf-8", errors="replace"))
+    if not identity:
+        _die(f"allowed-signers anchor {anchor} contains no principal to verify against")
+    ok, detail = _verify_ssh_signature(raw, sig, anchor_bytes, identity)
+    if not ok:
+        _die(
+            f"baseline signature verification failed for {sig_path}: {detail}. "
+            "The baseline may have been tampered with, or the signature was "
+            "made by a key/identity not listed in the allowed-signers anchor."
+        )
+    return True
+
+
+def load_baseline(repo: Path, override: Optional[str],
+                  allowed_signers: Optional[str] = None,
+                  signer_identity: Optional[str] = None,
+                  require_signature: bool = False) -> str:
+    if override:
+        return override
+    bf = repo / _BASELINE_FILE
+    try:
+        bf.lstat()
+    except FileNotFoundError:
+        _die("no baseline set. Run `pipewatch baseline` first.")
+    except OSError as e:
+        _die(f"cannot stat baseline file {bf}: {e.strerror or e}")
+    # One read: the same bytes are signature-verified and then parsed.
+    raw = _read_bounded_regular(bf, _MAX_BASELINE_BYTES, "baseline file")
+    sig_verified = _check_baseline_signature(
+        repo, bf, raw, allowed_signers, signer_identity, require_signature)
     try:
         content = raw.decode("utf-8").strip()
     except UnicodeDecodeError:
@@ -5906,23 +6118,24 @@ def load_baseline(repo: Path, override: Optional[str]) -> str:
         data = json.loads(content)
     except json.JSONDecodeError:
         data = None
+    key = os.environ.get("PIPEWATCH_HMAC_KEY")
     if isinstance(data, dict):
         commit = data.get("commit")
         if not isinstance(commit, str):
             _die(f"baseline file {bf} is malformed: 'commit' is not a string")
-        key = os.environ.get("PIPEWATCH_HMAC_KEY")
         if key:
             version = data.get("hmac_version", 1)
             if version == _BASELINE_HMAC_VERSION:
                 expected = _hmac_sign_v2(data, key)
             elif version == 1:
                 expected = _hmac_sign(commit, _as_str(data.get("timestamp")), key)
-                print(
-                    "warning: baseline uses legacy HMAC v1, which does not "
-                    "authenticate the whole baseline document. Re-sign with "
-                    "`pipewatch baseline` to upgrade to v2.",
-                    file=sys.stderr,
-                )
+                if not sig_verified:
+                    print(
+                        "warning: baseline uses legacy HMAC v1, which does not "
+                        "authenticate the whole baseline document. Re-sign with "
+                        "`pipewatch baseline` to upgrade to v2.",
+                        file=sys.stderr,
+                    )
             else:
                 _die(f"unsupported baseline HMAC version {version!r}")
             if not _hmac_mod.compare_digest(expected, _as_str(data.get("hmac"))):
@@ -5930,15 +6143,31 @@ def load_baseline(repo: Path, override: Optional[str]) -> str:
                     "baseline HMAC verification failed — the baseline file may "
                     "have been tampered with, or it was signed with a different key."
                 )
+        elif sig_verified and "hmac" in data:
+            # Ed25519 is the stronger, anchored evidence; the legacy HMAC can
+            # no longer be checked without the key, so it is advisory only.
+            print(
+                "warning: baseline carries a legacy HMAC but PIPEWATCH_HMAC_KEY "
+                "is not set; only the Ed25519 signature was verified.",
+                file=sys.stderr,
+            )
         return commit
-    # Plain-text format (backward compat) — refuse if signing is configured,
-    # because an attacker could have replaced a signed JSON baseline with a
-    # raw SHA to bypass HMAC verification entirely.
-    if os.environ.get("PIPEWATCH_HMAC_KEY"):
-        _die(
-            "PIPEWATCH_HMAC_KEY is set but the baseline file is not in "
-            "signed JSON format — refusing to proceed. Re-run `pipewatch baseline` "
-            "with the key set to create a fresh signed baseline."
+    # Plain-text format (backward compat) — refuse if HMAC signing is
+    # configured, because an attacker could have replaced a signed JSON
+    # baseline with a raw SHA to bypass HMAC verification entirely. A verified
+    # Ed25519 signature already authenticates these exact bytes, so with one
+    # the HMAC absence is advisory instead.
+    if key:
+        if not sig_verified:
+            _die(
+                "PIPEWATCH_HMAC_KEY is set but the baseline file is not in "
+                "signed JSON format — refusing to proceed. Re-run `pipewatch baseline` "
+                "with the key set to create a fresh signed baseline."
+            )
+        print(
+            "warning: PIPEWATCH_HMAC_KEY is set but the plain-text baseline has "
+            "no HMAC to check; the Ed25519 signature was verified.",
+            file=sys.stderr,
         )
     return content  # unsigned plain-text baseline accepted only when no key is configured
 
@@ -6267,19 +6496,25 @@ def _coverage_gap_report(repo: Path) -> dict:
 
 
 def _resolve_baseline(repo: Path, override: Optional[str], as_json: bool,
-                      fail_on: str = "info") -> str:
+                      fail_on: str = "info",
+                      allowed_signers: Optional[str] = None,
+                      signer_identity: Optional[str] = None,
+                      require_signature: bool = False) -> str:
     """load_baseline(), then verify it is a real full commit SHA and an
     ancestor of HEAD before any git command sees it.
 
     A repo with no baseline has never been evaluated, which is a
     coverage-gap finding under --json, not a bare stderr string (exit 1, or 0
-    when --fail-on none explicitly asks for report-only). HMAC failures,
-    malformed baselines and replayed/non-ancestor baselines still exit loudly
-    in both modes (exit 2) — tamper suspicion must never be demoted to a
-    coverage-gap finding.
+    when --fail-on none explicitly asks for report-only). HMAC/Ed25519
+    failures, malformed baselines and replayed/non-ancestor baselines still
+    exit loudly in both modes (exit 2) — tamper suspicion must never be
+    demoted to a coverage-gap finding.
     """
-    if override or (repo / _BASELINE_FILE).exists():
-        return _resolve_baseline_commit(repo, load_baseline(repo, override))
+    if override or os.path.lexists(repo / _BASELINE_FILE):
+        return _resolve_baseline_commit(repo, load_baseline(
+            repo, override, allowed_signers=allowed_signers,
+            signer_identity=signer_identity,
+            require_signature=require_signature))
     if as_json:
         print("error: no baseline set. Run `pipewatch baseline` first.", file=sys.stderr)
         _emit(_coverage_gap_report(repo), True, False)
@@ -6297,10 +6532,64 @@ def cmd_baseline(args):
     print(f"baseline → {commit}{suffix}")
 
 
+def cmd_sign(args):
+    """Create a detached OpenSSH (Ed25519) signature next to a file.
+
+    The key is only ever passed to ssh-keygen by path; its contents are never
+    read, echoed or logged by pipewatch.
+    """
+    target = Path(args.file)
+    key = (args.key or os.environ.get("PIPEWATCH_SIGNING_KEY")
+           or str(Path.home() / ".ssh" / "id_ed25519"))
+    key_path = Path(key).expanduser()
+    try:
+        key_st = key_path.lstat()
+    except OSError:
+        _die(f"signing key {key_path} does not exist "
+             "(pass --key or set PIPEWATCH_SIGNING_KEY)")
+    if not stat.S_ISREG(key_st.st_mode):
+        _die(f"signing key {key_path} is not a regular file")
+    raw = _read_bounded_regular(target, _MAX_PIPELINE_BYTES, "file to sign")
+    exe = _ssh_keygen_path()
+    tmpdir = tempfile.mkdtemp(prefix="pipewatch-sign-")
+    try:
+        tmp = Path(tmpdir) / target.name
+        tmp.write_bytes(raw)
+        try:
+            r = subprocess.run(
+                [exe, "-Y", "sign", "-f", str(key_path),
+                 "-n", _SIGN_NAMESPACE, str(tmp)],
+                capture_output=True, stdin=subprocess.DEVNULL, timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            _die(f"could not run ssh-keygen: {e}")
+        sig_tmp = Path(str(tmp) + ".sig")
+        if r.returncode != 0 or not sig_tmp.exists():
+            detail = (r.stderr or r.stdout or b"").decode(
+                "utf-8", "replace").strip()
+            _die(f"ssh-keygen could not sign {target}: "
+                 f"{detail[:300] or 'no signature produced'}")
+        sig = _read_bounded_regular(
+            sig_tmp, _MAX_SIGNATURE_BYTES, "generated signature")
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    sig_path = target.with_name(target.name + ".sig")
+    try:
+        _atomic_write_text(sig_path, sig.decode("utf-8"))
+    except (OSError, UnicodeDecodeError) as e:
+        _die(f"cannot write signature {sig_path}: {e}")
+    print(f"signature → {sig_path}")
+
+
 def cmd_scan(args):
     _reset_read_cache()
     repo = _repo(args.repo)
-    commit = _resolve_baseline(repo, args.baseline, args.json, args.fail_on)
+    commit = _resolve_baseline(
+        repo, args.baseline, args.json, args.fail_on,
+        allowed_signers=getattr(args, "allowed_signers", None),
+        signer_identity=getattr(args, "signer_identity", None),
+        require_signature=getattr(args, "require_signature", False),
+    )
     diffs = diff_pipeline_files(repo, commit)
     steps = diff_fingerprints(repo, commit)
     refused = _findings_from_refused_files(repo)
@@ -6476,7 +6765,12 @@ def cmd_audit(args):
     """Full audit: scan + pin-audit + static analysis."""
     _reset_read_cache()
     repo = _repo(args.repo)
-    commit = _resolve_baseline(repo, args.baseline, args.json, args.fail_on)
+    commit = _resolve_baseline(
+        repo, args.baseline, args.json, args.fail_on,
+        allowed_signers=getattr(args, "allowed_signers", None),
+        signer_identity=getattr(args, "signer_identity", None),
+        require_signature=getattr(args, "require_signature", False),
+    )
 
     diffs = diff_pipeline_files(repo, commit)
     steps = diff_fingerprints(repo, commit)
@@ -6604,6 +6898,19 @@ def main():
                        help="Lowest severity that exits 1 (default: info = any finding; "
                             "none = never fail on findings). Tool errors always exit 2.")
 
+    def _signature_args(s):
+        """Baseline Ed25519 options (accepted wherever a baseline may load)."""
+        s.add_argument("--allowed-signers", metavar="PATH",
+                       help="allowed_signers anchor for the baseline's Ed25519 "
+                            "signature (also PIPEWATCH_ALLOWED_SIGNERS; defaults "
+                            "to .github/allowed_signers when it exists).")
+        s.add_argument("--signer-identity", metavar="PRINCIPAL",
+                       help="Principal to verify the signature against "
+                            "(default: first principal in the anchor).")
+        s.add_argument("--require-signature", action="store_true",
+                       help="Refuse an unsigned baseline when an allowed-signers "
+                            "anchor is configured.")
+
     def _resolve_repo(args) -> str:
         return args.repo_pos if args.repo_pos else args.repo
 
@@ -6635,20 +6942,30 @@ def main():
     s = add("scan", "Diff pipeline files and step fingerprints against baseline.")
     _repo_args(s, baseline_flag=True)
     _output_args(s)
+    _signature_args(s)
     s.set_defaults(func=cmd_scan_w)
 
     s = add("pin-audit", "Flag uses: references not pinned to a commit SHA.")
     _repo_args(s, sha_verify=True)
     _output_args(s)
+    _signature_args(s)
     s.set_defaults(func=cmd_pin_w)
 
     s = add("static", "Static analysis: pull_request_target misuse, script injection, permissions, secret exposure, unsound if: conditions, self-hosted runners, workflow_run chains, checkout credential leakage, cache poisoning, shell hygiene.")
     _repo_args(s)
     _output_args(s)
+    _signature_args(s)
     s.add_argument("--shellcheck", action="store_true",
                    help="Also run the optional shellcheck backend over run: "
                         "blocks (bounded; also PIPEWATCH_SHELLCHECK=1).")
     s.set_defaults(func=cmd_static_w)
+
+    s = add("sign", "Create a detached Ed25519 signature for a file (ssh-keygen).")
+    s.add_argument("file", metavar="FILE")
+    s.add_argument("--key", metavar="PATH",
+                   help="Signing key (default: PIPEWATCH_SIGNING_KEY or "
+                        "~/.ssh/id_ed25519). The key is never printed.")
+    s.set_defaults(func=cmd_sign)
 
     s = add("snapshot", "Capture runner environment to JSON.")
     s.add_argument("--output", default=_SNAPSHOT_FILE, metavar="FILE")
@@ -6658,11 +6975,13 @@ def main():
     s.add_argument("baseline_snapshot"); s.add_argument("--current-snapshot", metavar="FILE")
     s.add_argument("--repo", default=".")
     _output_args(s)
+    _signature_args(s)
     s.set_defaults(func=cmd_env_diff)
 
     s = add("audit", "Full audit: scan + pin-audit + static analysis combined.")
     _repo_args(s, baseline_flag=True, sha_verify=True)
     _output_args(s)
+    _signature_args(s)
     s.add_argument("--shellcheck", action="store_true",
                    help="Also run the optional shellcheck backend over run: "
                         "blocks (bounded; also PIPEWATCH_SHELLCHECK=1).")
