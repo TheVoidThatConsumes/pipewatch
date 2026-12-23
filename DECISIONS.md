@@ -1927,3 +1927,266 @@ Stays 0.9.0.
 baseline -- 59 static + 1 schema), `python3 pipewatch.py audit --json .`
 (0 findings, exit 0) and `python3 scripts/gate_report.py <report.json>`
 (0 blocking) on this repo.
+
+---
+
+## Addendum 20 (Dec 23 2026) — PW-I8: shell-check of `run:` blocks
+
+New static check `_check_shell_hygiene`, one rule family `PW-SH-*` emitted by
+`static` and `audit`. It inspects each GitHub Actions `run:` block for shell
+constructs that execute or destroy without needing a `${{ ... }}`
+interpolation, and an optional external `shellcheck` backend can be requested
+with `--shellcheck` (or `PIPEWATCH_SHELLCHECK=1`). The backend never runs by
+default.
+
+### Category (taxonomy is controller-owned)
+
+`script-injection` is the registered slug for every reason except sudo-only
+findings, which use `permission-misconfig`: "user-controlled input reaches a
+shell command unsanitized" describes remote-code pipes, eval, unquoted
+destructive expansion and cd injection, while sudo is a privilege-scope
+surface, not an injection. A merged finding takes `script-injection` as soon
+as it carries any non-sudo reason. Both slugs already list `pipewatch` in
+`used_by`, so the vendored `categories.json` was **not** edited.
+
+### Rule semantics
+
+One finding per step, merging every reason by `(kind, vector)`; the severity
+is the highest merged reason and the evidence lists them all. Findings are
+sorted by (path, job, step index) before IDs are assigned.
+
+1. **Remote-code pipe (HIGH).** A download command (`curl`, `wget`, `fetch`,
+   `http`, `iwr`/`irm`/`Invoke-WebRequest`/`Invoke-RestMethod`,
+   `Start-BitsTransfer`) in one pipeline stage followed by an interpreter
+   stage (`bash`, `sh`, `zsh`, `dash`, `ksh`, `fish`, `python*`, `perl`,
+   `ruby`, `node`, `php`, `iex`/`Invoke-Expression`, `powershell`, `pwsh`).
+   `curl ... -o - | sh` is the same pipeline. Prefix commands (`sudo`,
+   `env`, `xargs`, ...) are skipped, so `curl x | sudo bash` is caught. A
+   download inside `<( )`, `$( )`, `( )` or a backtick argument of an
+   interpreter is the same vector (`bash <(curl ...)`,
+   `iex (irm ...)`, `bash -c "$(curl ...)"`). The reason names the pipe
+   (`pipe: curl | bash`).
+2. **eval (MEDIUM, HIGH when untrusted).** `eval`/`iex`/`Invoke-Expression`
+   whose argument expands a variable (outside single quotes), contains a
+   command substitution, or interpolates an expression. HIGH when the
+   expanded variable is tainted (env scope or an earlier in-run assignment),
+   when the expression is a dangerous context, or when the substitution
+   contains a download command.
+3. **Unquoted expansion in a destructive command (MEDIUM).**
+   `rm`, `rmdir`, `mv`, `cp`, `chmod`, `chown`, `shred`, `dd`, `truncate`,
+   and `find` with `-delete`/`-exec rm`: any argument with `$VAR`, `${VAR}`,
+   `$@`/`$*`/`$1` outside quoting. `"$VAR"` and `'$VAR'` are not flagged
+   (quoted expansion does not word-split or glob).
+4. **sudo (LOW).** `sudo`/`doas` at command position (after assignments,
+   keywords and prefixes). On self-hosted runners it is a privilege
+   escalation surface; on hosted runners it mostly widens the blast radius.
+5. **cd injection (HIGH), deduped against PW-09.** `cd`/`pushd` into a
+   directory that is tainted *within the run block*
+   (`DIR="${{ github.event... }}"; cd "$DIR"`). The exact expression or
+   tainted env var already reported by PW-09 is skipped: PW-09 owns direct
+   `${{ }}` interpolation and tainted env scopes, so a plain
+   `cd ${{ ... }}` produces one finding, from PW-09.
+6. **Optional shellcheck backend (MEDIUM).** With `--shellcheck` (or the env
+   var), `shellcheck -f json -s bash -S error -` runs once per `run:` block
+   when the binary exists; only `level == "error"` rows are mapped, capped
+   at 20 reasons per block and 100 rows per invocation. A missing binary is a
+   report warning ("built-in shell checks still ran"), never a crash and
+   never a silent clean. Timeouts (5 s per block, 30 s total), OSError,
+   non-JSON output and oversized blocks (> 64 KiB) are warnings too.
+
+### Judgment calls
+
+- **Heredoc bodies are data.** The check iterates `_iter_heredoc_lines`, so a
+  heredoc body is never read as commands. `bash <<EOF ... EOF` is therefore
+  not analyzed as shell (documented residual risk).
+- **Expressions are masked before shell parsing.** GitHub substitutes
+  `${{ ... }}` before the shell runs, so each becomes one opaque word
+  (`__PWEXPRn__`); rules that need the body look it up by index. This keeps
+  `cd ${{ a.b }}` from being split into four words.
+- **Quote-aware splitting, not a shell parser.** Groups are split on
+  `&&`/`||`/`;`/`&`, stages on `|`/`|&`, words on unquoted whitespace. `&`
+  split also cuts `2>&1` redirects, which is harmless for these rules.
+- **Pipeline heuristics.** Any interpreter stage after a download stage in
+  the same group counts, even with an intervening filter (`curl x | jq . |
+  bash`). This is deliberately conservative; treating it as remote code is
+  the safe direction.
+- **Merged findings stay bounded.** Reasons are capped at 20 per step,
+  texts at 5 per reason, analyzed stage text at 4096 chars, eval argument at
+  2048 chars, words at 200 per stage, arguments at 40 per command, and
+  findings at 100 with a truncation note. `_STEP_FIELDS`/`hash_step()` are
+  untouched, so baseline fingerprints do not change.
+
+### Residual risks
+
+- Static, textual shell understanding: functions, aliases, `source` of a
+  downloaded file, obfuscated commands (`c""url`, base64), and indirect
+  download-to-exec (`curl -o x; chmod +x x; ./x`) are not detected.
+- Taint is local to one `run:` block plus the step/job/workflow env scopes;
+  values produced by earlier steps (`$GITHUB_OUTPUT`, files) are not
+  followed.
+- The unquoted-expansion rule flags any unquoted var in a destructive
+  command, even a harmless `rm -f $KNOWN_FILE`; MEDIUM is intentional.
+- sudo is reported from the text, not from whether the runner actually
+  allows passwordless sudo.
+- Shellcheck analyzes the script with expressions masked; it cannot know
+  what an expression expands to, and only error-level rows are used.
+
+### Version
+
+Stays 0.9.0, following the same convention as PW-I2 through PW-I7.
+
+### Verified
+
+`python3 -m pytest -q` (638 passed, 1 skipped -- the real-shellcheck test is
+skipped when the binary is absent; 74 new collected tests over the 565
+baseline: 73 in tests/test_shell_checks.py (72 passed + that conditional
+skip) and 1 schema-envelope test), `python3 pipewatch.py audit
+--json .` (0 findings, exit 0) and `python3 scripts/gate_report.py
+<report.json>` (0 blocking) on this repo.
+
+---
+
+## Addendum 21 (Dec 23 2026) — PW-I8 review follow-up (CONCERNS)
+
+An independent review of Addendum 20 found the family real and bounded but
+raised six warnings and four notes. All are fixed in the working tree; this
+addendum supersedes the conflicting sentences in Addendum 20 (left in place
+as history).
+
+### 1. `|&` and `2>&1` (fixed)
+
+Command groups were split on `&&`/`||`/`;`/`&` before stages were split on
+`|`/`|&`, so the `&` in `|&` or `2>&1` cut the line first and the interpreter
+was never seen as a pipeline stage. Groups are now split on `&&`/`||`/`;`
+only; stages split on `|&`/`|`. A bare `&` (backgrounding) is no longer a
+command separator -- background commands on one line are analyzed as one
+stage, a deliberate tradeoff for correct pipe/redirect handling. Tests cover
+`curl x |& bash` and `curl x 2>&1 | bash`.
+
+### 2. Prefix options (fixed)
+
+`_sh_command` stopped at the first non-prefix word, so `sudo -E bash`,
+`xargs -0 bash`, `env -i bash` and `sudo -u root bash` resolved the command
+to an option (or its value). Prefix options are now skipped, and
+`_SH_PREFIX_ARG_OPTS` lists the per-prefix options that consume the next
+word (`sudo -u root`, `nice -n 5`, ...). Evidence now names the real command
+(`sudo: bash`, not `sudo: -e`). All four forms are tested as HIGH pipes.
+
+### 3. Multiline pipeline continuation (fixed)
+
+A line ending in a bare `|`, `|&`, `||` or `&&` continues on the next line
+in the shell, but only backslash-newline was joined. `_sh_logical_lines`
+joins a trailing unquoted continuation operator across lines (heredoc bodies
+stay attached to their opener). Tested with `curl ... |` + newline + `bash`.
+
+### 4. Download in a subshell/substitution source (fixed)
+
+`_sh_stage_download` recognizes a download behind `(`, `$(`, `` ` `` and
+`<(` markers anywhere in a stage, and the pipeline-source state is carried
+across `;` only while a `{`/`(` group is still open (`_sh_unclosed_group`).
+`(curl x) | bash`, `$(curl x) | bash`, `{ curl x; } | bash` and
+`echo $(curl x) | bash` are HIGH; `echo curl | bash` and
+`curl x; bash script.sh` stay clean.
+
+### 5. Cross-process determinism (fixed)
+
+`_shell_var_refs` returns a set, and the first tainted source was taken from
+set order, so evidence flipped between sources under different
+`PYTHONHASHSEED` values. Refs are sorted before selection. A subprocess test
+runs the CLI with six seeds and asserts one distinct evidence string.
+
+### 6. In-run taint gaps (fixed)
+
+- `export CMD=...`, `local CMD=...`, `declare -x CMD=...` are now tracked:
+  declaration keywords and their options are skipped before assignments.
+- An assignment from a download substitution (`X=$(curl ...)`) taints the
+  variable, so `eval "$X"` is HIGH, not MEDIUM.
+- `eval "$@"` / `eval "$1"` are eval of a variable (`_shell_param_refs`
+  includes `$@`/`$*`/`$1`-`$9`), MEDIUM, instead of CLEAN.
+
+### 7. Evidence cosmetics (fixed)
+
+Special parameters are rendered once (`rm -rf $@`, not `$$@`), `$(` and
+backticks render as `$(...)`/`` `...` ``, sudo evidence names the resolved
+command, and substitution evidence keeps the written marker
+(`iex (irm ...)`, `bash <(curl ...)`, `bash $(curl ...)`).
+
+### 8. find / destructive judgment calls (judged)
+
+- Fixed the false positive: `find $DIR -name '-delete'` is no longer a
+  delete action -- `-name` and the other value-taking predicates skip their
+  value.
+- Fixed the false negative within this rule's scope: `-exec` now recognizes a
+  destructive binary and an interpreter running `rm`
+  (`find $DIR -exec sh -c 'rm -f {}' \;` is flagged because `$DIR` is
+  unquoted).
+- `find ... -exec rm {} +` with no unquoted expansion is still not flagged:
+  the rule is about unsafe expansion, not about deletion being present at
+  all (a deliberate workflow-authored delete is not a vulnerability signal),
+  so the `-exec` recognition only matters when a variable is also unquoted.
+- `rm -rf $(cat list)` and backtick forms are now flagged as unquoted command
+  substitution in a destructive command.
+
+### 9. Dead constant (fixed)
+
+`_MAX_SH_TEXT_CHARS` was unused and is removed.
+
+### 10. Non-dict shellcheck rows (fixed)
+
+`_shellcheck_reasons` skips rows that are not dicts, so a mocked or future
+backend row can never raise `AttributeError`; a test feeds strings, `None`,
+an int and one valid row.
+
+### Residual risks (added)
+
+- Bare `&` backgrounding on one line is not split into separate commands.
+- Continuation joining is operator-based (`|`, `|&`, `||`, `&&`); a line
+  ending in a lone `\` is already handled by the heredoc iterator.
+- Prefix option handling is a per-prefix allowlist: an unknown option that
+  takes a value can still hide the command behind it.
+- `-exec` recognition is a bounded 12-word lookahead.
+
+### Version
+
+Stays 0.9.0.
+
+### Verified
+
+`python3 -m pytest -q` (667 passed, 1 skipped -- the real-shellcheck test;
+103 new collected tests over the 565 baseline: 102 in
+tests/test_shell_checks.py and 1 schema-envelope test), `python3
+pipewatch.py audit --json .` (0 findings, exit 0) and `python3
+scripts/gate_report.py <report.json>` (0 blocking) on this repo.
+
+---
+
+## Addendum 22 (Dec 23 2026) — PW-I8 round-2 re-review (three narrow items)
+
+The round-2 re-review verified all ten Addendum 21 fixes except a narrow part
+of the multiline item, plus two related cases. Fixed in the working tree.
+
+1. **`|&` continuation.** `_sh_continues` joined a line ending in `|`, `||`
+   or `&&` but not `|&` (its last char is `&`). It now treats a trailing
+   unquoted `|&` like `|`, so `curl x |&` + newline + `bash` is HIGH.
+2. **Standalone `&`.** Round 1 dropped `&` as a separator to protect `|&`
+   and `2>&1`, which lost `sleep 5 & curl x | bash`. Groups are now split by
+   `_sh_group_spans`, a quote-aware scanner where `&` is a separator only
+   when it is not part of `|&`, `&&`, `>&` or `&>`/`&>>`. Background commands
+   on one line are separate groups again, and `curl x & bash script.sh`
+   stays clean (no fake pipe). `curl x | bash & echo done` stays HIGH.
+3. **Backtick evidence.** The substitution reason always closed with `)`,
+   producing ``substitution: bash `curl ...)``. A backtick match now closes
+   with a backtick (``substitution: bash `curl ...` ``); `<(`, `$(` and `(`
+   forms keep the `)`.
+
+### Version
+
+Stays 0.9.0.
+
+### Verified
+
+`python3 -m pytest -q` (673 passed, 1 skipped -- the real-shellcheck test; 6
+new tests: `|&` continuation, three background-separator pipe cases, the
+background non-pipe, and backtick evidence), `python3 pipewatch.py audit
+--json .` (0 findings, exit 0) and `python3 scripts/gate_report.py
+<report.json>` (0 blocking) on this repo.

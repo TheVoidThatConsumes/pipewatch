@@ -16,6 +16,7 @@ CI/CD pipelines are high-value targets, given that they run with elevated permis
 | **Step fingerprinting** | Individual steps injected, removed, or silently modified between commits |
 | **pull_request_target misuse** | Workflows that check out and execute PR head code with base-branch write permissions -- the pattern behind numerous CI poisoning attacks |
 | **Script injection** | run: blocks and env: blocks that route user-controlled context values into shell commands -- both direct interpolation and the indirect env: VAR -> $VAR pattern are detected |
+| **Shell hygiene** | run: blocks that pipe a download into an interpreter (`curl ... \| bash`), `eval` a variable or command substitution, expand a variable unquoted inside a destructive command (`rm -rf $DIR`), invoke `sudo`, or `cd` into an in-run-tainted directory. The optional `--shellcheck` backend adds shellcheck's error-level findings |
 | **Workflow command file injection** | run: blocks that write attacker-influenced values into `$GITHUB_ENV` / `$GITHUB_OUTPUT` / `$GITHUB_PATH` -- direct `${{ }}` interpolation, shell variables carrying one, outputs consumed by privileged work -- plus the removed `::set-env::` / `::set-output::` commands |
 | **Unsound conditions** | `if:` conditions that gate privileged work on substring tests (`contains`/`startsWith`/`endsWith`) of attacker-controlled context, ternary-style `cond && a || b` precedence bugs, `always()`/`!cancelled()` on steps that use secrets or upload artifacts, and `==` comparisons of untrusted values used as a privilege gate |
 | **Permission misconfiguration** | Missing permissions: blocks and write-all or write-scoped permissions |
@@ -110,10 +111,12 @@ Covers GitHub Actions, GitLab CI, and Jenkinsfile stages.
 Static analysis with no baseline required. Audits all GitHub Actions workflow files in `.github/workflows/` for structural misconfigurations.
 
 ```
-pipewatch static [--repo PATH] [--verbose] [--json]
+pipewatch static [--repo PATH] [--shellcheck] [--verbose] [--json]
 ```
 
-Checks: `pull_request_target` misuse, script injection, workflow command file injection (`$GITHUB_ENV`/`$GITHUB_OUTPUT`/`$GITHUB_PATH` writes, deprecated `::set-env::`/`::set-output::`), missing or overpermissioned `permissions:` blocks, secret exposure (`secrets: inherit`, overprovisioned secret `env:`, unredacted `fromJSON`/direct secrets in `run:`), unsound `if:` conditions, self-hosted runners, unsafe `workflow_run` trigger chains, checkout credentials exposed to artifact uploads or cache saves, and cache poisoning across workflows.
+Checks: `pull_request_target` misuse, script injection, workflow command file injection (`$GITHUB_ENV`/`$GITHUB_OUTPUT`/`$GITHUB_PATH` writes, deprecated `::set-env::`/`::set-output::`), missing or overpermissioned `permissions:` blocks, secret exposure (`secrets: inherit`, overprovisioned secret `env:`, unredacted `fromJSON`/direct secrets in `run:`), unsound `if:` conditions, self-hosted runners, unsafe `workflow_run` trigger chains, checkout credentials exposed to artifact uploads or cache saves, cache poisoning across workflows, and shell hygiene.
+
+`--shellcheck` (or `PIPEWATCH_SHELLCHECK=1`) additionally runs the external `shellcheck` backend over each `run:` block when the binary is installed. It is never on by default; a missing binary, a timeout, or unparseable backend output becomes a report warning, not a crash or a silent clean result.
 
 ---
 
@@ -174,7 +177,7 @@ pipewatch env-diff BASELINE_SNAPSHOT [--current-snapshot FILE] [--repo PATH] [--
 Full audit in one pass: `scan` + `pin-audit` + `static`. Exits non-zero if any findings exist.
 
 ```
-pipewatch audit [--repo PATH] [--baseline SHA] [--verify-shas] [--token TOKEN] [--verbose] [--json]
+pipewatch audit [--repo PATH] [--baseline SHA] [--verify-shas] [--token TOKEN] [--shellcheck] [--verbose] [--json]
 ```
 
 ---
@@ -211,6 +214,7 @@ pipewatch init-runner [--snapshot-path PATH]
 | `PW-SEC-NNN` | Secret exposure: `secrets: inherit`, overprovisioned secret env, unredacted `fromJSON`/direct secret in `run:` | HIGH / MEDIUM |
 | `PW-COND-NNN` | Unsound condition gating privileged work (substring check, ternary, `always()`, untrusted `==`) | HIGH / MEDIUM |
 | `PW-WCMD-NNN` | Workflow command file injection (`$GITHUB_ENV`/`$GITHUB_OUTPUT`/`$GITHUB_PATH`) or deprecated `::set-env::`/`::set-output::` | HIGH / MEDIUM / LOW |
+| `PW-SH-NNN` | Shell hygiene in `run:` blocks: remote-code pipe, `eval`, unquoted destructive expansion, `sudo`, `cd` injection, optional shellcheck | HIGH / MEDIUM / LOW |
 | `PW-ENV-NNN` | Runner environment drift | MEDIUM / LOW |
 | `PW-GAP-001` | No baseline configured -- nothing was compared (`non_scored` coverage gap) | INFO |
 
@@ -326,6 +330,8 @@ Use `init-runner` to add runner environment monitoring alongside the audit step.
 **Conditions are not a security boundary** -- an `if:` that decides whether privileged work runs is only as strong as its weakest test. The `PW-COND-*` family reports substring/prefix/suffix tests (`contains`/`startsWith`/`endsWith`) over attacker-controlled context (`github.event.*`, `github.head_ref`, `github.ref_name`, `inputs.*`) because `contains(head_ref, 'release')` also matches `release-evil` (HIGH when it gates a deploy/publish/release-like step, a step using secrets, or a job with write permissions or an environment; MEDIUM otherwise); `cond && a || b` ternary precedence bugs (the `||` fallback wins when the middle operand is falsy); after-failure conditions (`always()`, `!cancelled()`, `cancelled() == false`, `if: true`, ...) on steps that use secrets or upload artifacts (they run after failures with potentially untrusted state); and `==` comparisons of untrusted values used as a privilege gate (MEDIUM; environment-gated jobs are exempt because the environment's protection rules are the real gate). One finding is emitted per condition with every rule merged, and `PW-09`/`PW-I5` keep ownership of their `run:`/`env:` sinks -- a step can carry one finding from each family, but no vector is counted twice. The category is the registered `script-injection` slug: the untrusted value reaches executable logic (the runner evaluates the condition), the same trust failure as a shell sink. See `DECISIONS.md` (PW-I6).
 
 **Command files are a privilege boundary** -- a `run:` step that writes to `$GITHUB_ENV`, `$GITHUB_OUTPUT` or `$GITHUB_PATH` is handing data to every later step, so the written value matters more than the shell that wrote it. The `PW-WCMD-*` family reports one finding per (step, target) with every reason merged: a directly interpolated attacker-controlled context (HIGH for env/path), a shell variable carrying one (MEDIUM -- a newline still injects a whole extra variable; the safe form is a heredoc with a random delimiter), and an `$GITHUB_OUTPUT` value consumed by deploy/publish/release-like, environment-gated or write-permissioned work (HIGH; MEDIUM when no privileged consumer is proven). `$GITHUB_STEP_SUMMARY` is not a target -- it is display-only -- and the removed `::set-env::`/`::set-output::` commands are still reported (MEDIUM/LOW). The family uses the registered `script-injection` slug and coexists with `PW-INJ`/`PW-SEC`/`PW-COND` (each owns a distinct sink) but never repeats a reason inside itself. See `DECISIONS.md` (PW-I7).
+
+**Shell constructs are code too** -- a `run:` block can be dangerous without any `${{ }}` interpolation: piping a download into an interpreter executes whatever the server returns, `eval` re-parses variable or substituted content as code, an unquoted expansion in `rm -rf $DIR` splits and globs attacker-shaped words, and `sudo` on a runner is a privilege surface. The `PW-SH-*` family reports one merged finding per step (pipe HIGH, eval MEDIUM/HIGH, unquoted destructive expansion MEDIUM, sudo LOW, `cd` into an in-run-tainted directory HIGH). Its `cd` vector is deduplicated against `PW-09`: the exact expression or tainted env var already reported as interpolation is not repeated, while in-run taint (`DIR="${{ ... }}"; cd "$DIR"`) is invisible to PW-09 and stays. The optional `--shellcheck` backend (never on by default) maps shellcheck's error-level rows to MEDIUM; a missing binary, timeout or bad output is a report warning, never a crash or a silent clean result. See `DECISIONS.md` (PW-I8).
 
 **Stdlib-first** -- `pyyaml` is the only dependency. The tool audits supply-chain risk and its own footprint is minimal by design.
 
