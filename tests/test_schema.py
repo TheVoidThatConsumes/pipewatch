@@ -263,3 +263,25 @@ jobs:
     assert cond[0]["category"] in _registered_categories()
     assert cond[0]["severity"] == "HIGH"
     assert "github.head_ref" in cond[0]["evidence"]
+
+
+def test_workflow_command_injection_is_registered_and_schema_valid(repo):
+    write_workflow(repo, "wcmd.yml", """\
+name: wcmd
+on: pull_request
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "X=${{ github.event.issue.title }}" >> $GITHUB_ENV
+""")
+    res = run_cli("static", "--json", str(repo))
+    assert res.returncode == 1
+    report = json.loads(res.stdout)
+    _validate(report)
+    wcmd = [f for f in report["findings"] if f["id"].startswith("PW-WCMD-")]
+    assert len(wcmd) == 1
+    assert wcmd[0]["category"] == "script-injection"
+    assert wcmd[0]["category"] in _registered_categories()
+    assert wcmd[0]["severity"] == "HIGH"
+    assert "github.event.issue.title" in wcmd[0]["evidence"]

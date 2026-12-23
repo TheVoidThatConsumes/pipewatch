@@ -2410,6 +2410,9 @@ def _skip_quoted(text: str, i: int) -> int:
 
 def _unquoted_spans(text: str):
     """(start, end) spans of ``text`` outside quoted strings."""
+    if "'" not in text and '"' not in text:
+        yield 0, len(text)
+        return
     i, n = 0, len(text)
     start = 0
     while i < n:
@@ -2975,7 +2978,8 @@ def _job_privilege_reasons(doc, job_name: str, job_def: dict) -> list[str]:
     push = triggers.get("push")
     if isinstance(push, dict) and push.get("tags"):
         reasons.append("tag push trigger")
-    for label in (_as_str(doc.get("name")).strip(), job_name):
+    for label in (_as_str(doc.get("name")).strip(), job_name,
+                  _as_str(job_def.get("name")).strip()):
         if label and _CACHE_PRIVILEGED_NAME_RE.search(label):
             reasons.append(f"release/publish/deploy-like name: {_clip(label)}")
             break
@@ -3256,6 +3260,685 @@ def _check_unsound_conditions(docs: dict[str, dict]) -> list[dict]:
     return findings
 
 
+# ── workflow command file injection: $GITHUB_ENV / $GITHUB_OUTPUT / $GITHUB_PATH ─
+#
+# A run: block that writes to the runner's per-step command files turns its own
+# text into runner state for every later step. GitHub substitutes ${{ ... }}
+# before the shell runs, so a newline in an attacker-controlled value becomes a
+# new NAME=value line -- arbitrary env vars, PATH entries or step/job outputs.
+# This family owns that write sink; PW-09 owns generic run: interpolation and
+# PW-I5 owns secret exposure, so a step can carry one finding from each family
+# but no vector is repeated inside PW-WCMD.
+
+_WCMD_TARGETS = ("GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH")
+_WCMD_TARGETS_SET = frozenset(_WCMD_TARGETS)
+_WCMD_TARGET_LABEL = {
+    "GITHUB_ENV": "$GITHUB_ENV",
+    "GITHUB_OUTPUT": "$GITHUB_OUTPUT",
+    "GITHUB_PATH": "$GITHUB_PATH",
+    "SET-ENV": "::set-env::",
+    "SET-OUTPUT": "::set-output::",
+}
+_WCMD_TARGET_RANK = {
+    name: rank for rank, name in enumerate(
+        _WCMD_TARGETS + ("SET-ENV", "SET-OUTPUT"))}
+_WCMD_ALT = "|".join(_WCMD_TARGETS)
+# $NAME, ${NAME}, $env:NAME, ${env:NAME} (PowerShell) and %NAME% (cmd).
+# Case-insensitive: the Windows runner treats env names that way.
+_WCMD_REF_RE = re.compile(
+    r"(?:\$\{?(?:env:)?(" + _WCMD_ALT + r")\}?"
+    r"|%(" + _WCMD_ALT + r")%)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+# <<DELIM / <<-DELIM / <<'DELIM'; <<< is a here-string, not a heredoc.
+_HEREDOC_OPEN_RE = re.compile(
+    r"<<(-?)(?!<)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]{0,100})\2")
+_WCMD_ASSIGN_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=")
+_WCMD_TEE_RE = re.compile(r"(?:^|[\s;&|(])tee(?:\s|$)")
+_WCMD_DEPRECATED_RE = re.compile(
+    r"::set-(env|output)\s+name=([^:\n]{0,200})::", re.IGNORECASE)
+_WCMD_OUTPUT_NAME_RE = re.compile(
+    r"(?:^|[\s\"'])([A-Za-z_][A-Za-z0-9_-]{0,100})(?:=|<<)")
+# NAME<<DELIM lines of the multiline command-file form (the delimiter is the
+# only thing that can end the value, so a random one contains any newline).
+_WCMD_MULTILINE_OPEN_RE = re.compile(
+    r"([A-Za-z_][A-Za-z0-9_]*)<<(-?)\s*(['\"]?)([^\s'\"]{1,200})\3")
+# needs.<job>.outputs.<name> / steps.<id>.outputs.<name>, dotted or bracketed.
+_WCMD_NEEDS_REF_RE = re.compile(
+    r"\bneeds\s*(?:\.\s*([A-Za-z0-9_-]+)|\[\s*['\"]([^'\"\n]{1,200})['\"]\s*\])"
+    r"\s*(?:\.\s*outputs|\[\s*['\"]outputs['\"]\s*\])"
+    r"\s*(?:\.\s*([A-Za-z0-9_-]+)|\[\s*['\"]([^'\"\n]{1,200})['\"]\s*\])",
+    re.IGNORECASE,
+)
+_WCMD_STEPS_REF_RE = re.compile(
+    r"\bsteps\s*(?:\.\s*([A-Za-z0-9_-]+)|\[\s*['\"]([^'\"\n]{1,200})['\"]\s*\])"
+    r"\s*(?:\.\s*outputs|\[\s*['\"]outputs['\"]\s*\])"
+    r"\s*(?:\.\s*([A-Za-z0-9_-]+)|\[\s*['\"]([^'\"\n]{1,200})['\"]\s*\])",
+    re.IGNORECASE,
+)
+_MAX_WCMD_FINDINGS = 100
+_MAX_WCMD_TEXT_CHARS = 1200
+_MAX_WCMD_REASON_CHARS = 800
+# Bounds that keep a hostile run: block linear: one write vector rescans at
+# most this much value text, one command group yields at most this many write
+# vectors, one vector keeps at most this many reasons, and a brace group's
+# accumulated text is capped.
+_MAX_WCMD_VALUE_CHARS = 4096
+_MAX_WCMD_WRITES_PER_GROUP = 8
+_MAX_WCMD_REASONS = 20
+_MAX_WCMD_HEREDOC_OPENERS = 4
+_MAX_WCMD_BRACE_CHARS = 8192
+
+
+def _strip_shell_comment(line: str) -> str:
+    """Drop a trailing ``#`` comment (outside quotes), quote-aware and linear."""
+    if "#" not in line:
+        return line
+    quote = None
+    i, n = 0, len(line)
+    while i < n:
+        ch = line[i]
+        if quote:
+            if ch == quote:
+                if quote == "'" and i + 1 < n and line[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+            elif ch == "\\" and quote == '"':
+                i += 1
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "#" and (i == 0 or line[i - 1].isspace()):
+            return line[:i]
+        i += 1
+    return line
+
+
+def _shell_split_spans(text: str,
+                       seps: tuple[str, ...]) -> list[tuple[str, int]]:
+    """(part, start offset) split on top-level separators, quote-aware.
+
+    The offset lets callers attribute line-scoped facts (a heredoc opener) to
+    the command group that owns them.
+    """
+    if not any(sep in text for sep in seps):
+        return [(text, 0)]
+    parts: list[tuple[str, int]] = []
+    buf: list[str] = []
+    start = 0
+    quote = None
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                if quote == "'" and i + 1 < n and text[i + 1] == "'":
+                    buf.append(text[i + 1])
+                    i += 2
+                    continue
+                quote = None
+            elif ch == "\\" and quote == '"' and i + 1 < n:
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(text[i + 1])
+            i += 2
+            continue
+        for sep in seps:
+            if text.startswith(sep, i):
+                parts.append(("".join(buf), start))
+                buf = []
+                i += len(sep)
+                start = i
+                break
+        else:
+            buf.append(ch)
+            i += 1
+    parts.append(("".join(buf), start))
+    return parts
+
+
+def _shell_split(text: str, seps: tuple[str, ...]) -> list[str]:
+    return [part for part, _start in _shell_split_spans(text, seps)]
+
+
+def _strip_single_quoted(text: str) -> str:
+    """Text with single-quoted spans removed (the shell never expands them).
+
+    Double-quoted spans are kept: the shell expands variables inside them.
+    Removed spans become spaces so tokens on either side cannot merge. Linear.
+    """
+    if "'" not in text:
+        return text
+    parts = []
+    i, n = 0, len(text)
+    start = 0
+    while i < n:
+        ch = text[i]
+        if ch == "'":
+            parts.append(text[start:i])
+            i += 1
+            while i < n:
+                if text[i] == "'":
+                    if i + 1 < n and text[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            start = i
+        elif ch == "\\":
+            i += 2
+        else:
+            i += 1
+    parts.append(text[start:])
+    return " ".join(parts)
+
+
+def _has_shell_brace(text: str, brace: str) -> bool:
+    """True for an unquoted ``{``/``}`` that is a shell group, not ``${{ }}``."""
+    if brace not in text:
+        return False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ("'", '"'):
+            i = _skip_quoted(text, i)
+        elif ch == "$" and text.startswith("${{", i):
+            end = _expr_close(text, i)
+            i = end + 2 if end >= 0 else n
+        elif ch == "\\":
+            i += 2
+        elif ch == brace:
+            return True
+        else:
+            i += 1
+    return False
+
+
+def _iter_heredoc_lines(run: str):
+    """Yield (logical command line, [(delimiter_quoted, body, opener offset)]).
+
+    Backslash-newline continuations are joined first (shell semantics: the
+    pair disappears), then heredoc bodies are consumed as data. Only a ``<<``
+    outside quotes opens a heredoc, and body lines are never yielded as
+    commands.
+    """
+    lines = run.splitlines()
+    i, n = 0, len(lines)
+    while i < n:
+        line = lines[i]
+        i += 1
+        while line.endswith("\\") and i < n:
+            line = line[:-1] + lines[i]
+            i += 1
+        line = _strip_shell_comment(line)
+        bodies: list[tuple[bool, str, int]] = []
+        spans = list(_unquoted_spans(line))
+        for m in _HEREDOC_OPEN_RE.finditer(line):
+            if not any(start <= m.start() < end for start, end in spans):
+                continue
+            strip_tabs = bool(m.group(1))
+            quoted = bool(m.group(2))
+            delim = m.group(3)
+            body = []
+            while i < n:
+                candidate = lines[i]
+                i += 1
+                if (candidate.lstrip("\t") if strip_tabs else candidate) == delim:
+                    break
+                body.append(candidate)
+            bodies.append((quoted, "\n".join(body), m.start()))
+        yield line, bodies
+
+
+def _wcmd_writes(stage: str) -> list[tuple[str, int, int, bool]]:
+    """(target, ref start, ref end, via_tee) writes in one simple command.
+
+    Jumps between ``$GITHUB_*`` matches with the regex engine instead of
+    walking every character, and looks at a bounded window before each match
+    for the redirect/tee operand, so a hostile stage stays linear. Only the
+    first target after a redirect is its operand; ``>> "$GITHUB_ENV"`` counts,
+    ``>> "log-$GITHUB_ENV"`` does not.
+    """
+    writes = []
+    tee_match = _WCMD_TEE_RE.search(stage)
+    tee_pos = tee_match.start() if tee_match else -1
+    i, n = 0, len(stage)
+    while i < n and len(writes) < _MAX_WCMD_WRITES_PER_GROUP:
+        m = _WCMD_REF_RE.search(stage, i)
+        if not m:
+            break
+        window = stage[max(0, m.start() - 64):m.start()]
+        # A path suffix ($GITHUB_ENV.tmp, ${GITHUB_ENV}/x) is a different file,
+        # not the command file the runner reads.
+        if stage[m.end():m.end() + 1] in (".", "/", "-"):
+            i = m.end()
+            continue
+        # The ref is the redirect operand when only whitespace/quotes separate
+        # it from the last `>`. A tee anywhere earlier in the stage makes it a
+        # tee operand instead.
+        if window.rstrip(" \t\"'").endswith(">"):
+            writes.append(((m.group(1) or m.group(2)).upper(),
+                           m.start(), m.end(), False))
+        elif 0 <= tee_pos < m.start():
+            writes.append(((m.group(1) or m.group(2)).upper(),
+                           m.start(), m.end(), True))
+        i = m.end()
+    return writes
+
+
+def _wcmd_output_names(value: str) -> list[str]:
+    """Output names assigned by ``name=value`` or ``name<<delim`` lines.
+
+    Literal ``\\n``/``\\r``/``\\t`` escapes in a printf format are boundaries
+    too: ``printf "a=1\\nb=2\\n"`` writes two output lines.
+    """
+    value = re.sub(r"\\[nrt]", " ", value)
+    names, seen = [], set()
+    for m in _WCMD_OUTPUT_NAME_RE.finditer(value):
+        name = m.group(1)
+        if name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names
+
+
+def _wcmd_random_delimiter(token: str, tainted: set[str]) -> bool:
+    """A delimiter an attacker cannot forge from a value: dynamic or long."""
+    if not token:
+        return False
+    if token.startswith("$") or "`" in token:
+        if _dangerous_contexts(token):
+            return False
+        return not (_shell_var_refs(token) & tainted)
+    # A constant like EOF can be typed into a value; require some entropy.
+    return len(token) >= 16 and any(c.isdigit() for c in token)
+
+
+def _heredoc_contained_refs(value: str, tainted: set[str]) -> set[str]:
+    """Shell vars expanded only inside a random-delimiter multiline block.
+
+    The documented multiline form is::
+
+        DELIM=$(openssl rand -hex 16)
+        echo "NAME<<$DELIM" >> "$GITHUB_ENV"
+        echo "$VALUE"
+        echo "$DELIM" >> "$GITHUB_ENV"
+
+    The random delimiter ends the value, so any newline in ``$VALUE`` is
+    contained -- this is the one form where expanding a tainted variable into
+    a command file is safe. Constant delimiters are not accepted (the value
+    could contain them). Refs expanded outside such a block stay flagged.
+    """
+    lines = value.splitlines()
+    openers: list[tuple[int, str]] = []
+    for idx, line in enumerate(lines):
+        for m in _WCMD_MULTILINE_OPEN_RE.finditer(line):
+            if _wcmd_random_delimiter(m.group(4), tainted):
+                openers.append((idx, m.group(4)))
+                if len(openers) >= _MAX_WCMD_HEREDOC_OPENERS:
+                    break
+        if len(openers) >= _MAX_WCMD_HEREDOC_OPENERS:
+            break
+    if not openers:
+        return set()
+    ranges = []
+    for open_idx, delim in openers:
+        for close_idx in range(len(lines) - 1, open_idx, -1):
+            if delim in lines[close_idx]:
+                ranges.append((open_idx, close_idx))
+                break
+    if not ranges:
+        return set()
+    inside: set[str] = set()
+    outside: set[str] = set()
+    for idx, line in enumerate(lines):
+        refs = _shell_var_refs(_strip_single_quoted(line))
+        bucket = inside if any(a < idx < b for a, b in ranges) else outside
+        bucket.update(refs)
+    return inside - outside
+
+
+def _output_consumer_privileges(doc: dict):
+    """Consumer privilege per producer output.
+
+    Returns ``(job_consumers, step_consumers)``:
+    ``job_consumers[job][name]`` and ``step_consumers[(job, step_id)][name]``
+    map an output to the privilege reasons of the work that reads it (an
+    unprivileged consumer records ``[]``, so "consumed" and "not consumed"
+    stay distinguishable). ``needs.<job>.outputs.<name>`` consumers are also
+    resolved through the producing job's ``outputs:`` remapping.
+    """
+    job_consumers: dict[str, dict[str, list[str]]] = {}
+    step_consumers: dict[tuple[str, str], dict[str, list[str]]] = {}
+    job_outputs: dict[str, dict[str, tuple[str, str]]] = {}
+    for job_name, job_def in _iter_jobs(doc):
+        remap = {}
+        for name, ref in _as_dict(job_def.get("outputs")).items():
+            for m in _WCMD_STEPS_REF_RE.finditer(_as_str(ref)):
+                remap[str(name)] = (m.group(1) or m.group(2),
+                                    m.group(3) or m.group(4))
+                break
+        job_outputs[job_name] = remap
+
+    def record(mapping: dict, name: str, reasons: list[str]) -> None:
+        bucket = mapping.setdefault(name, [])
+        for reason in reasons:
+            if reason not in bucket:
+                bucket.append(reason)
+
+    for job_name, job_def in _iter_jobs(doc):
+        job_priv = _job_privilege_reasons(doc, job_name, job_def)
+        texts = [(
+            _canonical_json({k: v for k, v in job_def.items()
+                             if k not in ("steps", "outputs")}),
+            job_priv,
+        )]
+        for _idx, step in _iter_steps(job_def):
+            texts.append((_canonical_json(step),
+                          job_priv + _step_privilege_reasons(step)))
+        for text, priv in texts:
+            for m in _WCMD_NEEDS_REF_RE.finditer(text):
+                producer = m.group(1) or m.group(2)
+                name = m.group(3) or m.group(4)
+                record(job_consumers.setdefault(producer, {}), name, priv)
+                mapped = job_outputs.get(producer, {}).get(name)
+                if mapped:
+                    record(step_consumers.setdefault(
+                        (producer, mapped[0]), {}), mapped[1], priv)
+            for m in _WCMD_STEPS_REF_RE.finditer(text):
+                record(step_consumers.setdefault(
+                    (job_name, m.group(1) or m.group(2)), {}),
+                    m.group(3) or m.group(4), priv)
+    return job_consumers, step_consumers
+
+
+def _wcmd_base_severity(target: str, direct: bool) -> str:
+    if target in ("GITHUB_ENV", "GITHUB_PATH"):
+        return "HIGH" if direct else "MEDIUM"
+    if target == "GITHUB_OUTPUT":
+        # An output only matters through a consumer; the privilege reason in
+        # _check_workflow_command_injection raises this to HIGH when proven.
+        return "MEDIUM"
+    return "MEDIUM" if target == "SET-ENV" else "LOW"
+
+
+def _collect_wcmd_vectors(run: str,
+                          env_taint: dict[str, str]) -> dict[str, dict]:
+    """Write vectors in one run: block -> {target: {reasons, names}}.
+
+    Each command group is split once; every stage is scanned once by
+    ``_wcmd_writes`` and at most ``_MAX_WCMD_WRITES_PER_GROUP`` values are
+    re-scanned, so the whole block stays linear in its length.
+    """
+    vectors: dict[str, dict] = {}
+    # None means "assigned a safe value", which shadows outer env taint.
+    local: dict[str, Optional[str]] = {}
+
+    def vector(target: str) -> dict:
+        return vectors.setdefault(target, {"reasons": {}, "names": []})
+
+    def add_reason(target: str, key: tuple, severity: str, text: str) -> None:
+        reasons = vector(target)["reasons"]
+        entry = reasons.get(key)
+        if entry is None:
+            if len(reasons) >= _MAX_WCMD_REASONS:
+                return
+            reasons[key] = {"severity": severity, "texts": [text]}
+            return
+        if _SEV_ORDER[severity] < _SEV_ORDER[entry["severity"]]:
+            entry["severity"] = severity
+        if text not in entry["texts"]:
+            entry["texts"].append(text)
+
+    def source_of(ref: str) -> Optional[str]:
+        if ref in _WCMD_TARGETS_SET:
+            return None
+        if ref in local:
+            return local[ref]
+        return env_taint.get(ref)
+
+    def expression_env_refs(text: str) -> set[str]:
+        refs: set[str] = set()
+        for expr in _iter_expressions(text):
+            refs.update(_ENV_CTX_REF_RE.findall(expr))
+        return refs
+
+    def consider(target: str, value: str, shell_text: str) -> None:
+        # One write vector never rescans unbounded value text: a hostile line
+        # can repeat a target thousands of times, so each capped write is
+        # analysed over a bounded window (the whole stage for real workflows).
+        value = value[:_MAX_WCMD_VALUE_CHARS]
+        shell_text = shell_text[:_MAX_WCMD_VALUE_CHARS]
+        for ctx in _dangerous_contexts(value):
+            add_reason(target, ("direct", ctx),
+                       _wcmd_base_severity(target, True), f"direct:{ctx}")
+        refs = _shell_var_refs(_strip_single_quoted(shell_text))
+        refs.update(expression_env_refs(value))
+        tainted = {k for k, v in local.items() if v} | set(env_taint)
+        contained = _heredoc_contained_refs(value, tainted)
+        for ref in sorted(refs):
+            src = source_of(ref)
+            if src and ref not in contained:
+                add_reason(target, ("indirect", ref),
+                           _wcmd_base_severity(target, False),
+                           f"indirect:{ref} (from {src})")
+        if target in ("GITHUB_OUTPUT", "SET-OUTPUT"):
+            names = vector(target)["names"]
+            for name in _wcmd_output_names(value):
+                if name not in names:
+                    names.append(name)
+
+    # Brace groups can span lines; state persists across the whole block.
+    brace_parts: list[str] = []
+    brace_chars = 0
+    brace_open = False
+    for line, bodies in _iter_heredoc_lines(run):
+        group_writes = 0
+        for group, gstart in _shell_split_spans(line, ("&&", "||", ";")):
+            gend = gstart + len(group)
+            if brace_open and brace_chars + len(group) <= _MAX_WCMD_BRACE_CHARS:
+                brace_parts.append(group)
+                brace_chars += len(group)
+            if _has_shell_brace(group, "{"):
+                brace_open = True
+                brace_parts = [group]
+                brace_chars = len(group)
+            closing = _has_shell_brace(group, "}")
+            # A `{ ...; } >> $GITHUB_ENV` redirect is outside the group: attach
+            # the grouped text to the write so its value is still analysed.
+            extra = ("\n".join(brace_parts)[:_MAX_WCMD_VALUE_CHARS]
+                     if brace_parts and closing else "")
+            group_bodies = [(quoted, text) for quoted, text, pos in bodies
+                            if gstart <= pos < gend]
+            body_expr = "\n".join(text for _quoted, text in group_bodies if text)
+            body_shell = "\n".join(text for quoted, text in group_bodies
+                                  if text and not quoted)
+            assign = _WCMD_ASSIGN_RE.match(group)
+            if assign:
+                var = assign.group(1)
+                rhs = group[assign.end():]
+                contexts = _dangerous_contexts(rhs)
+                local[var] = contexts[0] if contexts else None
+                if not contexts:
+                    for ref in sorted(
+                            _shell_var_refs(_strip_single_quoted(rhs))
+                            | expression_env_refs(rhs)):
+                        src = source_of(ref)
+                        if src:
+                            local[var] = src
+                            break
+            for m in _WCMD_DEPRECATED_RE.finditer(group):
+                kind = m.group(1).lower()
+                target = "SET-ENV" if kind == "env" else "SET-OUTPUT"
+                add_reason(target, ("deprecated", kind),
+                           _wcmd_base_severity(target, True),
+                           f"deprecated:{kind} workflow command")
+                if kind == "output":
+                    names = vector(target)["names"]
+                    name = m.group(2).strip()
+                    if name and name not in names:
+                        names.append(name)
+                consider(target, group[m.end():], group[m.end():])
+            stages = _shell_split_spans(group, ("|",))
+            for si, (stage, _sstart) in enumerate(stages):
+                if group_writes >= _MAX_WCMD_WRITES_PER_GROUP:
+                    break
+                for target, ref_start, ref_end, via_tee in _wcmd_writes(stage):
+                    value = stage[:ref_start] + " " + stage[ref_end:]
+                    if via_tee:
+                        value = " ".join(
+                            text for text, _ in stages[:si]) + " " + value
+                    if extra:
+                        value += "\n" + extra
+                    consider(
+                        target,
+                        value + ("\n" + body_expr if body_expr else ""),
+                        value + ("\n" + body_shell if body_shell else ""))
+                    group_writes += 1
+                    if group_writes >= _MAX_WCMD_WRITES_PER_GROUP:
+                        break
+            if closing:
+                brace_open = False
+                brace_parts = []
+                brace_chars = 0
+    return {target: data for target, data in vectors.items()
+            if data["reasons"]}
+
+
+def _wcmd_consumer_reasons(job_consumers: dict, step_consumers: dict,
+                           job: str, step_id: str,
+                           names: list[str]) -> list[str]:
+    """Privilege reasons of the work that consumes this step's output(s)."""
+    reasons: list[str] = []
+    maps = [job_consumers.get(job, {})]
+    if step_id:
+        maps.append(step_consumers.get((job, step_id), {}))
+    for mapping in maps:
+        if names:
+            for name in names:
+                reasons.extend(mapping.get(name, []))
+        else:
+            for bucket in mapping.values():
+                reasons.extend(bucket)
+        reasons.extend(mapping.get("*", []))
+    return list(dict.fromkeys(reasons))
+
+
+_WCMD_IMPACT = {
+    "GITHUB_ENV": (
+        "A newline in the value becomes a new NAME=value line, so an attacker "
+        "can set arbitrary environment variables for every later step in the "
+        "job (NODE_OPTIONS, LD_PRELOAD, PATH, ...) and poison later jobs that "
+        "trust them."),
+    "GITHUB_OUTPUT": (
+        "A newline in the value forges additional step/job outputs; downstream "
+        "work that consumes them acts on attacker-chosen values."),
+    "GITHUB_PATH": (
+        "A newline in the value prepends attacker-chosen directories to PATH, "
+        "so a later step executes an attacker-supplied binary."),
+}
+_WCMD_DEPRECATED_DESC = (
+    "The ::set-env::/::set-output:: workflow commands were removed by GitHub "
+    "because their values were injected into the runner's environment/outputs "
+    "exactly like a command file write. Use $GITHUB_ENV/$GITHUB_OUTPUT with a "
+    "constant value or a random-delimiter heredoc instead.")
+
+
+def _check_workflow_command_injection(docs: dict[str, dict]) -> list[dict]:
+    """Flag untrusted values written into workflow command files (PW-WCMD-*).
+
+    One finding per (step, write target), merging every reason:
+    - direct: an attacker-controlled ``${{ ... }}`` context is written;
+    - indirect: a shell variable carrying one is written (MEDIUM -- a
+      multiline value still injects; the safe form is a heredoc with a random
+      delimiter);
+    - privileged-consumer: an ``$GITHUB_OUTPUT`` value consumed by deploy/
+      publish/release-like, environment-gated or write-permissioned work.
+
+    ``$GITHUB_STEP_SUMMARY`` is deliberately not a target (display only), and
+    ``::set-env::``/``::set-output::`` are reported as deprecated commands.
+    """
+    entries: list[tuple[tuple, dict]] = []
+    for path in sorted(docs):
+        doc = _as_dict(docs[path])
+        workflow_env = _as_dict(doc.get("env"))
+        job_consumers, step_consumers = _output_consumer_privileges(doc)
+        for job_name, job_def in _iter_jobs(doc):
+            job_env = {**workflow_env, **_as_dict(job_def.get("env"))}
+            for idx, step in _iter_steps(job_def):
+                run = _as_str(step.get("run"))
+                if not run:
+                    continue
+                taint = _tainted_env({**job_env, **_as_dict(step.get("env"))})
+                step_id = _as_str(step.get("id")).strip()
+                label = _as_str(step.get("name")).strip() or f"step[{idx}]"
+                for target, data in _collect_wcmd_vectors(run, taint).items():
+                    reasons = data["reasons"]
+                    if target in ("GITHUB_OUTPUT", "SET-OUTPUT"):
+                        privileged = _wcmd_consumer_reasons(
+                            job_consumers, step_consumers, job_name, step_id,
+                            data["names"])
+                        if privileged:
+                            reasons[("privileged-consumer", "output")] = {
+                                "severity": ("HIGH" if target == "GITHUB_OUTPUT"
+                                             else "MEDIUM"),
+                                "texts": [f"privileged consumer: {r}"
+                                          for r in privileged],
+                            }
+                    severity = min((r["severity"] for r in reasons.values()),
+                                   key=lambda s: _SEV_ORDER[s])
+                    location = f"{path}::{_clip(job_name)}::step[{idx}]"
+                    target_label = _WCMD_TARGET_LABEL[target]
+                    if target in ("SET-ENV", "SET-OUTPUT"):
+                        desc = _WCMD_DEPRECATED_DESC
+                    else:
+                        desc = (
+                            f"Step '{_clip(label)}' writes an attacker-influenced "
+                            f"value to {target_label} in a run: block. "
+                            + _WCMD_IMPACT[target]
+                            + " Never splice untrusted context into a command "
+                            "file: write constant values, or use a heredoc with a "
+                            "random delimiter and pass the value through an env "
+                            "var without interpolating it into the script.")
+                    texts = [text for _key, entry in sorted(reasons.items())
+                             for text in entry["texts"]]
+                    evidence = (
+                        f"step={_clip(label)}  target={target_label}  "
+                        f"reasons={_clip('; '.join(texts), _MAX_WCMD_REASON_CHARS)}")
+                    if data["names"]:
+                        evidence += f"  outputs={data['names'][:5]}"
+                    entries.append((
+                        (path, job_name, idx, _WCMD_TARGET_RANK[target]),
+                        _finding(
+                            "", severity, "script-injection",
+                            f"Workflow command file injection ({target_label}): "
+                            f"{location}",
+                            desc[:_MAX_WCMD_TEXT_CHARS], location, evidence),
+                    ))
+    entries.sort(key=lambda e: e[0])
+    findings: list[dict] = []
+    for i, (_key, finding) in enumerate(entries[:_MAX_WCMD_FINDINGS], 1):
+        finding["id"] = f"PW-WCMD-{i:03d}"
+        findings.append(finding)
+    if len(entries) > _MAX_WCMD_FINDINGS:
+        findings[-1]["evidence"] += (
+            f"  (finding cap {_MAX_WCMD_FINDINGS} reached: "
+            f"{len(entries) - _MAX_WCMD_FINDINGS} more not reported)")
+    return findings
+
+
 def static_analysis(repo: Path) -> list[dict]:
     """Run all static checks that don't require a baseline commit."""
     docs = _load_workflow_docs(repo)
@@ -3272,6 +3955,9 @@ def static_analysis(repo: Path) -> list[dict]:
         # The condition check owns the if: sink; its reasons merge per
         # condition and never repeat a vector PW-09/PW-I5 already classify.
         + _check_unsound_conditions(docs)
+        # The command-file check owns the $GITHUB_ENV/$GITHUB_OUTPUT/
+        # $GITHUB_PATH write sink; reasons merge per write vector.
+        + _check_workflow_command_injection(docs)
     )
 
 

@@ -1675,3 +1675,255 @@ Stays 0.9.0.
 `python3 -m pytest -q` (505 passed),
 `python3 pipewatch.py audit --json .` (0 findings, exit 0) and
 `python3 scripts/gate_report.py <report.json>` (0 blocking) on this repo.
+
+## Addendum 18 (Dec 23 2026) — PW-I7: workflow command file injection ($GITHUB_ENV / $GITHUB_OUTPUT)
+
+New static check `_check_workflow_command_injection`, one rule family
+`PW-WCMD-*` emitted by `static` and `audit`. A `run:` block that writes to the
+runner's per-step command files turns part of its own text into runner state
+for every later step; GitHub substitutes `${{ ... }}` before the shell runs, so
+a newline in an attacker-controlled value becomes an extra `NAME=value` line.
+The check owns that write sink.
+
+### Category (taxonomy is controller-owned)
+
+The registered `script-injection` slug was chosen. The write is a shell
+command receiving unsanitized user-controlled input, and the injected content
+is then executed or trusted by later steps; the same trust failure as PW-09.
+`script-injection` already lists `pipewatch` in `used_by`, so no taxonomy
+change is needed and the vendored `categories.json` was **not** edited.
+
+### Prefix (deviation from the roadmap's suggested family)
+
+The roadmap sketch named the family `PW-ENV-*`, but `PW-ENV-*` is already the
+runner environment drift family (`env-diff`, category `runner-drift`, README
+finding-ID table). Two families emitting the same prefix would make ID
+filtering ambiguous for consumers, so this family uses `PW-WCMD-*`
+(workflow command). The roadmap intent -- a dedicated family for
+`$GITHUB_ENV`/`$GITHUB_OUTPUT` injection -- is unchanged.
+
+### Rule semantics
+
+One finding per (step, write target), where a target is `$GITHUB_ENV`,
+`$GITHUB_OUTPUT`, `$GITHUB_PATH`, `::set-env::` or `::set-output::`. Every
+reason that fires is merged into that finding; the severity is the highest
+merged reason. IDs are assigned after a deterministic sort by (path, job,
+step index, target order), so dict order cannot change the output.
+
+1. **Direct interpolation (HIGH for env/path, MEDIUM for output without a
+   privileged consumer).** The written value contains an attacker-controlled
+   context: `github.event.*`, `github.head_ref`, `github.ref_name`,
+   `inputs.*` (the same `_dangerous_contexts` classifier PW-09 uses).
+   `$GITHUB_ENV`/`$GITHUB_PATH` are HIGH unconditionally: a newline sets
+   arbitrary variables (`NODE_OPTIONS`, `LD_PRELOAD`, `PATH`, ...) for every
+   later step in the job. `$GITHUB_OUTPUT` is only as dangerous as its
+   consumer, so it is MEDIUM until rule 3 proves privilege.
+2. **Indirect through a shell variable (MEDIUM).** The value expands `$T`,
+   `${T}`, `$env:T`, `%T%` or `${{ env.T }}` where `T` was populated from an
+   untrusted expression -- step/job/workflow `env:`, or an in-run assignment
+   `T="${{ ... }}"` earlier in the same block (`_shell_var_refs` plus the
+   existing `_tainted_env` propagation, one pass per line). A multiline value
+   can still inject through the expansion; the safe form is a heredoc with a
+   random delimiter, not merely env indirection.
+3. **Privileged output consumer (HIGH).** An `$GITHUB_OUTPUT` (or
+   `::set-output::`) value is consumed by work with elevated privilege:
+   `needs.<job>.outputs.<name>` or `steps.<id>.outputs.<name>` read by a job or
+   step that is release/publish/deploy-like, environment-gated, or has
+   effective write permissions. The producer's `outputs:` remapping is
+   resolved, so `outputs: {ver: steps.meta.outputs.version}` matched against
+   `needs.build.outputs.ver` still finds the write of `version`. Without a
+   privileged consumer the finding stays MEDIUM.
+4. **Deprecated workflow commands.** `::set-env::` is MEDIUM (the env
+   poisoning channel still works on old/self-hosted runners) and
+   `::set-output::` is LOW, raised to MEDIUM when a privileged consumer reads
+   the named output. GitHub removed both commands for exactly this injection.
+
+Not targets: `$GITHUB_STEP_SUMMARY` (display-only, no later step reads it as
+privilege), and plain reads such as `cat $GITHUB_ENV`.
+
+### Judgment calls
+
+- **Write, not mention.** A target is only a vector when the reference follows
+  a redirection (`>`/`>>`, quote-aware, so `>> "$GITHUB_ENV"` and
+  `>> ${GITHUB_ENV}` count but `[[ a > b ]]`-style comparisons and `cat
+  $GITHUB_ENV` reads do not) or is an argument to `tee`. `$env:GITHUB_ENV`
+  (PowerShell) and `%GITHUB_ENV%` (cmd) are accepted; matching is
+  case-insensitive because the Windows runner's env names are.
+- **Heredoc handling.** `<<DELIM`, `<<-DELIM` and quoted delimiters are parsed
+  line by line and their bodies are treated as data, not as commands. A quoted
+  delimiter means the shell does not expand `$VAR` in the body, so only
+  `${{ ... }}` (substituted by GitHub before the shell) can inject; an
+  unquoted body is scanned for both. A constant body with no interpolation is
+  not flagged, which is the documented safe form.
+- **Comments are stripped** (quote-aware `#`), so a commented-out write is not
+  a finding.
+- **Dedupe.** Within the family, reasons are keyed by (kind, vector): the same
+  context written twice is one reason, and direct + indirect in one write is
+  one finding with both reasons and the highest severity. Across families,
+  PW-09 owns generic `run:`/`env:` interpolation, PW-I5 owns secret exposure,
+  PW-COND owns `if:`, and PW-WCMD owns command-file writes -- each family
+  reports its own sink exactly once, the same policy as PW-COND (a step can
+  carry one finding from each, no family repeats another's reason).
+- **Privilege heuristics are shared** with the cache-poisoning and condition
+  checks (`_job_privilege_reasons`, `_step_privilege_reasons`,
+  `_CACHE_PRIVILEGED_NAME_RE`), so "deploy/publish/release-like" means the
+  same thing everywhere.
+- **Bounded and linear.** Each command group is split once; target matches
+  are jumped between with the regex engine (bounded 64-char lookback for the
+  redirect/tee operand), at most 8 writes are analysed per group, value text
+  is capped at 4096 chars per write, reasons at 20 per vector, and brace
+  accumulation at 8192 chars. Heredoc bodies are consumed once; variable/
+  context tokens are capped at 200 chars; reasons are clipped at 800 chars
+  in evidence and descriptions at 1200; at most 100 findings are emitted with
+  a truncation note on the last one. `_STEP_FIELDS` and `hash_step()` are
+  untouched, so baseline fingerprints do not change. See Addendum 19 for the
+  measured 1 MiB adversarial timings.
+
+### Residual risks
+
+- Static text only: whether a value is truly attacker-reachable depends on
+  the trigger and GitHub's evaluation, which are not modeled beyond the
+  shared privilege heuristics.
+- The write target must be the literal `$GITHUB_ENV` (or siblings). An alias
+  (`F=$GITHUB_ENV; echo ... >> $F`) or a non-standard mechanism (`dd
+  of=$GITHUB_ENV`, `sed -i $GITHUB_ENV`) is not recognized.
+- Output names are extracted from `name=value` / `name<<delim` text. A
+  computed name, or a job output produced outside a step's `$GITHUB_OUTPUT`,
+  can only be matched conservatively (unknown name -> all consumers of that
+  step are considered).
+- Shell semantics are approximated: quote-aware splitting handles the common
+  POSIX forms but is not a full parser (command substitution, functions,
+  `eval`, and `xargs`-style indirect writes are not followed).
+- A heredoc delimiter that never appears consumes the rest of the block as
+  body (as the shell would); writes after it are not seen.
+
+### Version
+
+Stays 0.9.0, following the same convention as PW-I2/PW-I3/PW-I4/PW-I5/PW-I6.
+
+### Verified
+
+`python3 -m pytest -q` (565 passed; new tests cover direct writes in every
+shell spelling, env-indirect via `env:` and in-run assignment, `${{ env.T }}`,
+privileged vs unprivileged output consumers, remapped job outputs, step-level
+privilege, safe/quoted/unquoted heredocs, constant values, summary not
+flagged, reads and commented writes not flagged, deprecated commands with and
+without privilege, merged direct+indirect reasons, repeated writes, separate
+targets in deterministic order, the finding cap, hostile input bounding, and a
+schema-valid envelope with the registered category),
+`python3 pipewatch.py audit --json .` (0 findings, exit 0) and
+`python3 scripts/gate_report.py <report.json>` (0 blocking) on this repo.
+
+## Addendum 19 (Dec 23 2026) — PW-I7 review follow-up (CONCERNS)
+
+An independent review found the core semantics real but raised two must-fix
+warnings and nine notes. All are fixed in the working tree; this addendum
+supersedes the conflicting boundedness sentence and test count in
+Addendum 18.
+
+### 1. Quadratic CPU blowup (availability/DoS, fixed)
+
+`_wcmd_writes` rescanned the growing prefix for every `$GITHUB_*` match and
+`consider` rescanned the growing value for every write. `_wcmd_writes` now
+jumps between target matches with the regex engine, inspects a bounded
+64-char window for the redirect/tee operand, and finds the first `tee` once
+per stage. The collector caps writes per command group (8), reasons per
+vector (20), value text analysed per write (4096 chars) and brace
+accumulation (8192 chars), so a hostile block is linear with a small
+constant. Measured here: the 1 MiB `">> $GITHUB_ENV " * n` line takes
+~0.06 s (it was 0.82 s at 2000 tokens and scaled quadratically), a 1 MiB
+`$GITHUB_ENV ` ref-spam line ~0.11 s, and a plain 1 MiB line ~0.04 s.
+Regression tests assert both < 1 s wall time and the work counter (at most
+8 dangerous-context scans for the whole 1 MiB redirect-spam line).
+
+### 2. Heredoc bodies attached to every write on the line (fixed)
+
+Heredoc bodies are attributed to the command group that owns the opener
+(tracked by the opener's offset). `echo "v=1" >> $GITHUB_OUTPUT && cat
+<<EOF ... EOF` no longer reports the fabricated output, and the same shape
+for `$GITHUB_ENV` is clean; a body written by its own `cat >> $GITHUB_ENV`
+still flags.
+
+### 3. Content after the redirect target (fixed)
+
+The write value is now the whole simple command with the target ref removed,
+so `echo >> $GITHUB_ENV "X=${{ ... }}"` and
+`tee -a $GITHUB_ENV <<< "${{ ... }}"` are analysed.
+
+### 4. Continuations and brace groups (fixed)
+
+Backslash-newline continuations are joined before analysis (shell
+semantics: the pair disappears), and brace-group text is accumulated across
+lines, so `{ echo "X=${{ ... }}"; } >> $GITHUB_ENV` and its multiline form
+carry the grouped value into the write.
+
+### 5. Single-quoted variables (fixed)
+
+Shell-variable and env-ref extraction runs on text with single-quoted spans
+removed (`_strip_single_quoted`); double-quoted spans are kept because the
+shell expands inside them. `echo 'X=$T' >> $GITHUB_ENV` with a tainted `T`
+is clean.
+
+### 6. `env.T` outside `${{ }}` (fixed)
+
+`env.<name>` refs are collected from expression bodies only
+(`_iter_expressions`), so the literal text `env.T` is not treated as an
+expansion.
+
+### 7. Stale taint (fixed)
+
+A shell assignment always replaces the local taint state: `T="safe"` clears
+an earlier taint and shadows outer env taint, while `T=$U` re-taints from
+`U`.
+
+### 8. Path suffix (fixed)
+
+`$GITHUB_ENV.tmp`, `${GITHUB_ENV}.tmp` and `$GITHUB_ENV/extra` name different
+files and are no longer treated as the command file.
+
+### 9. Job display names (fixed)
+
+`_job_privilege_reasons` now considers `jobs.<id>.name` alongside the
+workflow name and the job key, so `name: Deploy to production` grants
+privilege in PW-WCMD (and in the other families that share the helper).
+
+### 10. printf output names (fixed)
+
+Literal `\n`/`\r`/`\t` escapes are treated as line boundaries when extracting
+output names, so `printf "ver1=...\nver2=...\n"` yields both names.
+
+### 11. Self-inconsistent remediation (fixed)
+
+The documented random-delimiter multiline pattern is now actually safe: a
+tainted variable expanded only between a `NAME<<DELIM` opener and a matching
+closing line is not reported when the delimiter is dynamic (a shell variable
+or command substitution that is not itself tainted) or a long literal with a
+digit. A constant delimiter (`EOF`) stays MEDIUM because the value can
+contain it, which is exactly why GitHub recommends a random one.
+
+### 12. Docs
+
+The Addendum 18 boundedness sentence and test count are corrected, and this
+addendum records the per-issue fixes.
+
+### Residual risks (added)
+
+- The 64-char lookback before a target ref is a heuristic: a redirect
+  separated from its operand by more than 64 chars would be missed (not
+  realistic shell).
+- Values longer than 4096 chars are analysed only up to the cap.
+- A `$GITHUB_ENV` reference inside single quotes is still treated as a
+  target (pre-existing edge; the shell would not expand it).
+- The path-suffix check is textual: an alias variable holding the same path
+  is not resolved.
+
+### Version
+
+Stays 0.9.0.
+
+### Verified
+
+`python3 -m pytest -q` (565 passed; 60 new collected tests over the 505
+baseline -- 59 static + 1 schema), `python3 pipewatch.py audit --json .`
+(0 findings, exit 0) and `python3 scripts/gate_report.py <report.json>`
+(0 blocking) on this repo.
