@@ -2352,6 +2352,910 @@ def _check_cache_poisoning(docs: dict[str, dict]) -> list[dict]:
     return findings
 
 
+# ── unsound if: conditions (PW-I6) ──────────────────────────────────────────
+
+# Context namespaces a condition cannot trust: the event payload is shaped by
+# whoever triggered the run, head_ref is the fork branch name, ref_name is a
+# branch/tag name, and inputs come from the dispatcher or calling workflow.
+_UNTRUSTED_CONDITION_PREFIXES = (
+    "github.event", "github.head_ref", "github.ref_name", "inputs",
+)
+# Condition operators, longest first so `>=` is never read as `>`.
+_CONDITION_OPERATORS = ("&&", "||", "==", "!=", ">=", "<=", ">", "<", "!")
+# Precedence inside a condition: comparisons bind tighter than &&, which
+# binds tighter than || (all left-associative).
+_BOOL_PREC = {"||": 1, "&&": 2, "==": 3, "!=": 3, ">": 3, "<": 3,
+              ">=": 3, "<=": 3}
+_SUBSTRING_FUNCS = frozenset({"contains", "startswith", "endswith"})
+_SUBSTRING_NAMES = {"contains": "contains", "startswith": "startsWith",
+                    "endswith": "endsWith"}
+_MAX_CONDITION_CHARS = 4096
+_MAX_CONDITION_FINDINGS = 100
+_MAX_CONTEXT_TOKEN_CHARS = 200
+_MAX_CONDITION_TEXT_CHARS = 1200
+_MAX_LABEL_CHARS = 120
+# One bracket-access component with a literal key: ['name'] / ["name"].
+_BRACKET_KEY_RE = re.compile(r"\[\s*(['\"])([A-Za-z0-9_-]{1,200})\1\s*\]")
+_LITERAL_OPERAND_RE = re.compile(
+    r"^(?:'(?:[^']|'')*'|\"(?:[^\"\\]|\\.)*\"|true|false|null|-?\d+(?:\.\d+)?)$",
+    re.IGNORECASE | re.DOTALL)
+_STATUS_FUNCS = frozenset({"always", "cancelled", "success", "failure"})
+_STATUS_CALL_RE = re.compile(
+    r"\b(always|failure|success|cancelled)\s*\(\s*\)", re.IGNORECASE)
+_NUMBER_RE = re.compile(r"-?(?:\d+(?:\.\d+)?|\.\d+)")
+
+
+def _skip_quoted(text: str, i: int) -> int:
+    """Index just past the quoted string starting at ``i`` (or len(text)).
+
+    GitHub expression strings are single-quoted with ``''`` as the escape;
+    double quotes are accepted too and use backslash escapes. One forward
+    pass, so every caller stays linear on hostile scalars.
+    """
+    quote = text[i]
+    i += 1
+    n = len(text)
+    while i < n:
+        if text[i] == quote:
+            if quote == "'" and i + 1 < n and text[i + 1] == "'":
+                i += 2
+                continue
+            return i + 1
+        if text[i] == "\\" and quote == '"':
+            i += 2
+            continue
+        i += 1
+    return n
+
+
+def _unquoted_spans(text: str):
+    """(start, end) spans of ``text`` outside quoted strings."""
+    i, n = 0, len(text)
+    start = 0
+    while i < n:
+        if text[i] in ("'", '"'):
+            if start < i:
+                yield start, i
+            i = _skip_quoted(text, i)
+            start = i
+        else:
+            i += 1
+    if start < n:
+        yield start, n
+
+
+def _normalize_context_access(expr: str) -> str:
+    """Rewrite bracket/spaced access into the dotted context spelling.
+
+    ``github['head_ref']``, ``github [ 'head_ref' ]`` and
+    ``github . head_ref`` all become ``github.head_ref``. Bracket and dot
+    access are equivalent in GitHub expressions; whether its parser accepts
+    whitespace around ``.``/``[`` is unverified, so this only ever affects
+    matching, never evaluation. Quote-aware and linear: quoted strings are
+    copied verbatim, so a bracket inside a string literal is never rewritten.
+    """
+    if not isinstance(expr, str) or ("[" not in expr and "." not in expr):
+        return expr if isinstance(expr, str) else ""
+    out: list[str] = []
+    i, n = 0, len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch in ("'", '"'):
+            j = _skip_quoted(expr, i)
+            out.append(expr[i:j])
+            i = j
+            continue
+        if ch.isspace():
+            j = i
+            while j < n and expr[j].isspace():
+                j += 1
+            prev = out[-1][-1] if out and out[-1] else ""
+            nxt = expr[j] if j < n else ""
+            if prev in ".[" or nxt in ".[]":
+                i = j  # whitespace is not part of a context access
+                continue
+            out.append(expr[i:j])
+            i = j
+            continue
+        if ch == "[":
+            m = _BRACKET_KEY_RE.match(expr, i)
+            if m:
+                out.append("." + m.group(2))
+                i = m.end()
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _untrusted_condition_contexts(expr: str) -> list[str]:
+    """Attacker-influenced context tokens read by a condition expression.
+
+    Same namespaces as the workflow-level untrusted inputs (PW-09): the event
+    payload, head_ref (fork branch name), ref_name (branch/tag) and inputs.
+    Bracket and dot access are normalized first (``github['head_ref']`` ==
+    ``github.head_ref``, the same equivalence the needs-output matching uses),
+    then a quote-aware substring scan with boundaries; tokens are length-capped.
+    """
+    if not isinstance(expr, str) or not expr:
+        return []
+    text = _normalize_context_access(expr)
+    low = text.lower()
+    found: list[str] = []
+    seen: set[str] = set()
+    for seg_start, seg_end in _unquoted_spans(text):
+        segment = low[seg_start:seg_end]
+        for prefix in _UNTRUSTED_CONDITION_PREFIXES:
+            start = 0
+            while True:
+                rel = segment.find(prefix, start)
+                if rel < 0:
+                    break
+                start = rel + len(prefix)
+                i = seg_start + rel
+                if i > 0 and (low[i - 1].isalnum() or low[i - 1] in "_.-"):
+                    continue  # part of a longer identifier: notgithub.event
+                end = i + len(prefix)
+                if end < seg_end and (low[end].isalnum() or low[end] == "_"):
+                    continue  # github.event_name is not the event payload
+                while (end < seg_end and end - i < _MAX_CONTEXT_TOKEN_CHARS
+                       and low[end] not in " \t\r\n(),<>=!&|:"):
+                    end += 1
+                token = text[i:end]
+                if token not in seen:
+                    seen.add(token)
+                    found.append(token)
+    return found
+
+
+def _iter_condition_calls(expr: str):
+    """Yield ``(name_lower, args_text, name_start)`` for every function call.
+
+    One quote-aware pass with a stack, so nested calls are all reported and a
+    hostile unclosed scalar costs one pass, not a rescan per call.
+    """
+    stack: list[tuple[str, int, int]] = []  # (name, open paren, name start)
+    i, n = 0, len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch in ("'", '"'):
+            i = _skip_quoted(expr, i)
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i
+            while j < n and (expr[j].isalnum() or expr[j] == "_"):
+                j += 1
+            name = expr[i:j].lower()
+            k = j
+            while k < n and expr[k].isspace():
+                k += 1
+            if k < n and expr[k] == "(":
+                stack.append((name, k, i))
+                i = k + 1
+                continue
+            i = j
+            continue
+        if ch == "(":
+            stack.append(("", i, i))
+        elif ch == ")" and stack:
+            name, open_idx, name_start = stack.pop()
+            if name:
+                yield name, expr[open_idx + 1:i], name_start
+        i += 1
+
+
+def _condition_operands(expr: str) -> list[tuple[str, str, int]]:
+    """Split a condition into ``(chunk, operator_after, paren_depth)`` pieces.
+
+    Quote-aware, so ``==`` or ``&&`` inside a string literal is not an
+    operator. Parentheses are kept in the chunks but tracked in the depth of
+    the following operator (a ternary grouped as ``(a && b) || c`` is not the
+    precedence bug).
+    """
+    parts: list[tuple[str, str, int]] = []
+    depth = 0
+    start = 0
+    i, n = 0, len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch in ("'", '"'):
+            i = _skip_quoted(expr, i)
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        op = next((o for o in _CONDITION_OPERATORS if expr.startswith(o, i)), "")
+        if op:
+            parts.append((expr[start:i], op, depth))
+            i += len(op)
+            start = i
+            continue
+        i += 1
+    parts.append((expr[start:], "", depth))
+    return parts
+
+
+def _condition_levels(expr: str) -> list[list[tuple[str, str]]]:
+    """Operator sequences per paren nesting level, outermost sequence last.
+
+    Each parenthesized group is one opaque operand at its outer level (its
+    full text) and is parsed as its own sequence inside, so a group's
+    trailing operand stays attached to the operator that opened it:
+    ``(a && b || c)`` keeps ``c`` as ``||``'s right operand instead of
+    losing it to the outer level. Quote-aware, iterative and linear.
+    """
+    completed: list[list[tuple[str, str]]] = []
+    stack: list[tuple[list[tuple[str, str]], list[str]]] = [([], [])]
+    opens: list[int] = []
+    i, n = 0, len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch in ("'", '"'):
+            j = _skip_quoted(expr, i)
+            stack[-1][1].append(expr[i:j])
+            i = j
+            continue
+        if ch == "(":
+            opens.append(i)
+            stack.append(([], []))
+            i += 1
+            continue
+        if ch == ")":
+            if len(stack) > 1:
+                seq, buf = stack.pop()
+                seq.append(("".join(buf), ""))
+                completed.append(seq)
+                stack[-1][1].append(expr[opens.pop():i + 1])
+            else:
+                stack[-1][1].append(ch)
+            i += 1
+            continue
+        op = next((o for o in _CONDITION_OPERATORS if expr.startswith(o, i)), "")
+        if op:
+            seq, buf = stack[-1]
+            seq.append(("".join(buf), op))
+            stack[-1] = (seq, [])
+            i += len(op)
+            continue
+        stack[-1][1].append(ch)
+        i += 1
+    while stack:
+        seq, buf = stack.pop()
+        seq.append(("".join(buf), ""))
+        completed.append(seq)
+    return completed
+
+
+def _clip(text, limit: int = _MAX_LABEL_CHARS) -> str:
+    """Bound a label for evidence/location text."""
+    text = str(text)
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _build_expr_tree(seq: list[tuple[str, str]]) -> tuple:
+    """Boolean/comparison tree of one depth level, by operator precedence.
+
+    ``&&`` binds tighter than ``||`` and comparisons tighter than both,
+    left-associative; ``!`` is a prefix on the next operand. The chunk
+    before a prefix ``!`` is not an operand of its own, so it is skipped.
+    """
+    operands: list[tuple] = []
+    ops: list[str] = []
+    pending_not = 0
+
+    def reduce_once() -> None:
+        op = ops.pop()
+        right = operands.pop() if operands else ("leaf", "")
+        left = operands.pop() if operands else ("leaf", "")
+        operands.append((op, left, right))
+
+    for chunk, op in seq:
+        if op == "!":
+            pending_not += 1
+            continue
+        node: tuple = ("leaf", chunk)
+        while pending_not:
+            node = ("not", node)
+            pending_not -= 1
+        operands.append(node)
+        if op in _BOOL_PREC:
+            while ops and _BOOL_PREC[ops[-1]] >= _BOOL_PREC[op]:
+                reduce_once()
+            ops.append(op)
+    while ops:
+        reduce_once()
+    return operands[-1] if operands else ("leaf", "")
+
+
+def _tree_children(node: tuple) -> tuple:
+    kind = node[0]
+    if kind == "leaf":
+        return ()
+    if kind == "not":
+        return (node[1],)
+    return (node[1], node[2])
+
+
+def _tree_has_ternary(node: tuple) -> bool:
+    """A ``||`` whose left operand is a ``&&`` -- the real ternary bug.
+
+    Iterative: a hostile ``a && && && ...`` chain builds a left-deep tree
+    thousands of levels deep, which a recursive walk would not survive.
+    """
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if n[0] == "||" and n[1][0] == "&&":
+            return True
+        stack.extend(_tree_children(n))
+    return False
+
+
+def _tree_literals_only(node: tuple) -> bool:
+    """Iterative: every leaf is a literal (see _tree_has_ternary for why)."""
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if n[0] == "leaf":
+            if not _is_literal_operand(n[1]):
+                return False
+        else:
+            stack.extend(_tree_children(n))
+    return True
+
+
+def _iter_ternary_nodes(node: tuple):
+    """Yield ``(middle, fallback)`` of every ``cond && a || b`` node."""
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if n[0] == "||" and n[1][0] == "&&":
+            yield n[1][2], n[2]
+        stack.extend(_tree_children(n))
+
+
+def _tree_leaf_texts(node: tuple) -> list[str]:
+    out: list[str] = []
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if n[0] == "leaf":
+            out.append(n[1])
+        else:
+            stack.extend(_tree_children(n))
+    return out
+
+
+def _is_literal_operand(text: str) -> bool:
+    return bool(_LITERAL_OPERAND_RE.match(_strip_outer_parens(text)))
+
+
+def _ternary_nodes(levels: list[list[tuple[str, str]]]):
+    """(middle, fallback) tree nodes for every real ternary association."""
+    for seq in levels:
+        yield from _iter_ternary_nodes(_build_expr_tree(seq))
+
+
+def _ternary_bug(levels: list[list[tuple[str, str]]]) -> bool:
+    """True only for the actual ``cond && a || b`` association.
+
+    ``a || b && c || d`` parses as ``(a || (b && c)) || d`` -- the ``&&`` is
+    not the left operand of the final ``||`` -- and an all-literal
+    expression cannot select a different runtime value, so neither is
+    flagged. Each paren level is a separate sequence (see
+    _condition_levels), so fully parenthesized ternaries are still seen.
+    """
+    for seq in levels:
+        root = _build_expr_tree(seq)
+        if not _tree_literals_only(root) and _tree_has_ternary(root):
+            return True
+    return False
+
+
+def _ternary_selected_text(levels: list[list[tuple[str, str]]]) -> str:
+    """Leaf text of the middle and fallback operands of every ternary node."""
+    texts: list[str] = []
+    for middle, fallback in _ternary_nodes(levels):
+        texts.extend(_tree_leaf_texts(middle))
+        texts.extend(_tree_leaf_texts(fallback))
+    return " ".join(texts)
+
+
+def _strip_outer_parens(text: str) -> str:
+    """Strip parentheses that wrap the whole text, in one linear pass.
+
+    Matching pairs are indexed once with a quote-aware stack, then the
+    outermost pairs are consumed from the outside in -- repeated
+    rescanning would be quadratic on deeply nested input.
+    """
+    text = text.strip()
+    match: dict[int, int] = {}
+    stack: list[int] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ("'", '"'):
+            i = _skip_quoted(text, i)
+            continue
+        if ch == "(":
+            stack.append(i)
+        elif ch == ")" and stack:
+            match[stack.pop()] = i
+        i += 1
+    start, end = 0, n
+    while start < end and text[start] == "(" and match.get(start) == end - 1:
+        start += 1
+        end -= 1
+    return text[start:end].strip()
+
+
+def _normalize_status_calls(text: str) -> str:
+    """``always ( )`` -> ``always()`` so spaced spellings classify the same."""
+    return _STATUS_CALL_RE.sub(lambda m: m.group(1).lower() + "()", text)
+
+
+def _status_atom(text: str):
+    """True/False/None for one operand, evaluated at after-failure time.
+
+    The condition is evaluated as if an earlier step had failed and the run
+    was not cancelled: ``always()``=true, ``failure()``=true,
+    ``success()``=false, ``cancelled()``=false. Literals follow GitHub
+    truthiness (numbers, ``null``, quoted strings); anything else is unknown.
+    """
+    low = " ".join(_normalize_status_calls(
+        _strip_outer_parens(text)).split()).lower()
+    if low == "always()":
+        return True
+    if low == "cancelled()":
+        return False
+    if low == "success()":
+        return False
+    if low == "failure()":
+        return True
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if low == "null":
+        return False
+    if _NUMBER_RE.fullmatch(low):
+        try:
+            return float(low) != 0
+        except ValueError:
+            return None
+    if low[:1] in ("'", '"') and _skip_quoted(low, 0) == len(low):
+        return len(low) > 2  # GitHub truthiness: non-empty string
+    return None
+
+
+def _apply_status_op(kind: str, left, right):
+    if kind == "&&":
+        if left is False or right is False:
+            return False
+        if left is True and right is True:
+            return True
+        return None
+    if kind == "||":
+        if left is True or right is True:
+            return True
+        if left is False and right is False:
+            return False
+        return None
+    if kind == "==":
+        return None if left is None or right is None else left == right
+    if kind == "!=":
+        return None if left is None or right is None else left != right
+    if kind in (">", "<", ">=", "<="):
+        if left is None or right is None:
+            return None
+        return {">": left > right, "<": left < right,
+                ">=": left >= right, "<=": left <= right}[kind]
+    return None
+
+
+def _eval_status_tree(node: tuple):
+    """Iterative post-order evaluation (deep hostile chains must not crash)."""
+    stack: list[tuple[tuple, bool]] = [(node, False)]
+    values: list = []
+    while stack:
+        n, expanded = stack.pop()
+        kind = n[0]
+        if kind == "leaf":
+            values.append(_status_atom(n[1]))
+        elif kind == "not":
+            if not expanded:
+                stack.append((n, True))
+                stack.append((n[1], False))
+            else:
+                value = values.pop()
+                values.append(None if value is None else not value)
+        else:
+            if not expanded:
+                stack.append((n, True))
+                stack.append((n[2], False))
+                stack.append((n[1], False))
+            else:
+                right = values.pop()
+                left = values.pop()
+                values.append(_apply_status_op(kind, left, right))
+    return values[-1] if values else None
+
+
+def _mentions_status(body: str) -> bool:
+    return any(name in _STATUS_FUNCS
+               for name, _args, _start in _iter_condition_calls(body))
+
+
+def _after_failure_condition(body: str) -> bool:
+    """Whether the condition can run after an earlier failure.
+
+    The body is unwrapped from fully enclosing parentheses first, so
+    ``(always() == false)`` evaluates like ``always() == false``, then the
+    outermost paren level is evaluated (groups are opaque operands whose
+    status calls are normalized). A statically true result (``always()``,
+    ``!cancelled()``, ``cancelled() == false``, ``if: true``) is capable; an
+    unknown result counts only when a status function is mentioned
+    (``always() && <ctx>``). A plain ``github.ref == ...`` condition is not
+    pulled in.
+    """
+    levels = _condition_levels(_strip_outer_parens(body))
+    value = _eval_status_tree(
+        _build_expr_tree(levels[-1] if levels else []))
+    if value is True:
+        return True
+    return value is not False and _mentions_status(body)
+
+
+def _after_failure_label(body: str) -> str:
+    low = " ".join(body.split()).lower()
+    if "always()" in low:
+        return "always()"
+    if "!cancelled()" in low or "! cancelled()" in low:
+        return "!cancelled()"
+    if "failure()" in low:
+        return "failure()"
+    if "cancelled()" in low:
+        return "cancelled() == false"
+    return "a truthy condition"
+
+
+def _condition_body(raw) -> str:
+    """Expression text of an ``if:`` value, without a single ``${{ }}`` wrapper.
+
+    Unquoted YAML ``true``/``false`` arrive as booleans and numbers as ints;
+    both are coerced to their expression spelling so ``if: true`` and
+    ``if: 1`` are still recognized with GitHub's truthiness.
+    """
+    if isinstance(raw, bool):
+        return "true" if raw else "false"
+    if isinstance(raw, (int, float)):
+        return str(raw)
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip()
+    if not text:
+        return ""
+    if len(text) > _MAX_CONDITION_CHARS:
+        text = text[:_MAX_CONDITION_CHARS]
+    if text.startswith("${{"):
+        end = _expr_close(text, 0)
+        if end > 0 and not text[end + 2:].strip():
+            return text[3:end].strip()
+    return text
+
+
+def _effective_write_scopes(doc, job_def: dict) -> list[str]:
+    """Job-level permissions override workflow-level ones, like GitHub."""
+    perms = job_def.get("permissions")
+    if perms is None:
+        perms = doc.get("permissions")
+    if perms == "write-all":
+        return ["write-all"]
+    if isinstance(perms, dict):
+        return _repo_write_scopes(perms)
+    return []
+
+
+def _job_privilege_reasons(doc, job_name: str, job_def: dict) -> list[str]:
+    """Why work gated by a condition in this job is privileged."""
+    reasons: list[str] = []
+    scopes = _effective_write_scopes(doc, job_def)
+    if scopes:
+        reasons.append(f"job has write permissions: {','.join(scopes)}")
+    if job_def.get("environment") is not None:
+        reasons.append("environment-gated job")
+    triggers = _get_triggers(doc)
+    if "release" in triggers:
+        reasons.append("release trigger")
+    push = triggers.get("push")
+    if isinstance(push, dict) and push.get("tags"):
+        reasons.append("tag push trigger")
+    for label in (_as_str(doc.get("name")).strip(), job_name):
+        if label and _CACHE_PRIVILEGED_NAME_RE.search(label):
+            reasons.append(f"release/publish/deploy-like name: {_clip(label)}")
+            break
+    return reasons
+
+
+def _step_secret_text(step: dict) -> str:
+    return " ".join((
+        _as_str(step.get("run")),
+        _canonical_json(step.get("env")),
+        _canonical_json(step.get("with")),
+    ))
+
+
+def _step_uses_secrets(step: dict) -> bool:
+    return bool(_SECRET_ACCESS_RE.search(_step_secret_text(step)))
+
+
+def _step_privilege_reasons(step: dict) -> list[str]:
+    """Why work gated by a condition on this step is privileged."""
+    reasons: list[str] = []
+    for label in (_as_str(step.get("name")).strip(),
+                  _as_str(step.get("uses")).strip()):
+        if label and _CACHE_PRIVILEGED_NAME_RE.search(label):
+            reasons.append(f"release/publish/deploy-like step: {_clip(label)}")
+            break
+    if _step_uses_secrets(step):
+        reasons.append("step uses secrets")
+    return reasons
+
+
+def _step_after_failure_facts(step: dict) -> list[str]:
+    """What makes running this step after a failure risky."""
+    facts: list[str] = []
+    if _step_uses_secrets(step):
+        facts.append("uses secrets")
+    if _UPLOAD_ARTIFACT_RE.match(_as_str(step.get("uses")).strip()):
+        facts.append("uploads artifacts")
+    return facts
+
+
+def _merge_condition_reason(reasons: dict, key: tuple, severity: str,
+                            text: str) -> None:
+    """Merge one rule reason into a condition's reason map (highest severity wins)."""
+    entry = reasons.get(key)
+    if entry is None:
+        reasons[key] = {"severity": severity, "texts": [text]}
+        return
+    if _SEV_ORDER[severity] < _SEV_ORDER[entry["severity"]]:
+        entry["severity"] = severity
+    if text not in entry["texts"]:
+        entry["texts"].append(text)
+
+
+def _condition_reasons(body: str, privilege: list[str], *, is_step: bool,
+                       env_gated: bool, step_facts: list[str]) -> dict:
+    """All unsound-condition rules that fire for one ``if:`` expression.
+
+    Keyed by (rule, vector) so a vector is counted once even when several
+    rules see it; severities merge upward.
+    """
+    reasons: dict = {}
+    privileged = bool(privilege)
+    calls = list(_iter_condition_calls(body))
+    parts = _condition_operands(body)
+    levels = _condition_levels(body)
+
+    # 1. contains()/startsWith()/endsWith() over attacker-controlled context.
+    substring: dict[str, set[str]] = {}
+    for name, args, _start in calls:
+        if name not in _SUBSTRING_FUNCS:
+            continue
+        for ctx in _untrusted_condition_contexts(args):
+            substring.setdefault(ctx, set()).add(_SUBSTRING_NAMES[name])
+    for ctx in sorted(substring):
+        funcs = "/".join(sorted(substring[ctx]))
+        _merge_condition_reason(
+            reasons, ("substring", ctx),
+            "HIGH" if privileged else "MEDIUM",
+            f"{funcs}() over attacker-controlled {ctx}: a substring test is "
+            "bypassable (a branch/tag/input like 'release-evil' satisfies "
+            "contains(..., 'release')), so it cannot gate privileged work")
+
+    # 2. `cond && a || b` ternary precedence bug in the condition itself.
+    if _ternary_bug(levels):
+        _merge_condition_reason(
+            reasons, ("ternary",), "MEDIUM",
+            "ternary-style `cond && a || b`: when `a` is falsy the `|| b` "
+            "fallback wins even if `cond` is true (GitHub expressions have no "
+            "ternary operator), so the fallback can select a different value")
+
+    # 3. After-failure conditions on a step with secrets/artifacts. The
+    # condition is evaluated at after-failure time, so always(),
+    # !cancelled(), cancelled() == false and if: true all count, while
+    # always() == false does not.
+    if is_step and step_facts and _after_failure_condition(body):
+        _merge_condition_reason(
+            reasons, ("always",), "MEDIUM",
+            f"{_after_failure_label(body)} runs this step after earlier "
+            f"failures even though it {', '.join(step_facts)}: failed or "
+            "partially-trusted steps can leave untrusted state behind")
+
+    # 4. == on attacker-controlled values as a privilege gate. An
+    # environment-gated job is not flagged: the environment's protection
+    # rules are the actual gate, not the comparison.
+    if not env_gated:
+        equalities: set[str] = set()
+        for p, (_chunk, op, _depth) in enumerate(parts):
+            if op != "==":
+                continue
+            right = parts[p + 1][0] if p + 1 < len(parts) else ""
+            equalities.update(
+                _untrusted_condition_contexts(parts[p][0] + " " + right))
+        for ctx in sorted(equalities):
+            if privileged:
+                _merge_condition_reason(
+                    reasons, ("equality", ctx), "MEDIUM",
+                    f"== comparison of attacker-controlled {ctx} decides "
+                    "privilege: equality on a mutable untrusted value is "
+                    "weaker than a protected-branch/environment check")
+    return reasons
+
+
+def _condition_entry(entries: dict, path: str, job: str, step_index: int) -> dict:
+    key = (path, job, step_index)
+    entry = entries.get(key)
+    if entry is None:
+        entry = entries[key] = {"condition": "", "privilege": [], "reasons": {}}
+    return entry
+
+
+def _store_condition(entries: dict, path: str, job: str, step_index: int,
+                     body: str, privilege: list[str], reasons: dict) -> None:
+    if not reasons:
+        return
+    entry = _condition_entry(entries, path, job, step_index)
+    if body and not entry["condition"]:
+        entry["condition"] = body
+    if privilege and not entry["privilege"]:
+        entry["privilege"] = list(dict.fromkeys(privilege))
+    for key, value in reasons.items():
+        merged = entry["reasons"].get(key)
+        if merged is None:
+            entry["reasons"][key] = {"severity": value["severity"],
+                                    "texts": list(value["texts"])}
+            continue
+        if _SEV_ORDER[value["severity"]] < _SEV_ORDER[merged["severity"]]:
+            merged["severity"] = value["severity"]
+        for text in value["texts"]:
+            if text not in merged["texts"]:
+                merged["texts"].append(text)
+
+
+def _collect_value_ternaries(entries: dict, value, label: str, path: str,
+                             job: str, step_index: int) -> None:
+    """Record meaning-changing ternaries in env:/with: values at one location.
+
+    Only a ``cond && a || b`` whose operands read a secret or an
+    attacker-controlled context is kept: then the fallback can select a
+    different security-relevant value, not just a different string.
+    """
+    for key, raw in _as_dict(value).items():
+        if not isinstance(raw, str) or not raw or len(raw) > _MAX_CONDITION_CHARS:
+            continue
+        levels = _condition_levels(raw)
+        if not _ternary_bug(levels):
+            continue
+        # Only when the middle or fallback operand can carry a different
+        # security-relevant value -- a secret in just the *condition* does
+        # not make the fallback meaningful (secrets.COND && 'a' || 'b').
+        selected = _ternary_selected_text(levels)
+        if not (_untrusted_condition_contexts(selected)
+                or _SECRET_ACCESS_RE.search(selected)):
+            continue
+        entry = _condition_entry(entries, path, job, step_index)
+        label_key = _clip(f"{label} {key}")
+        _merge_condition_reason(
+            entry["reasons"], ("ternary-value", label_key), "MEDIUM",
+            f"ternary in {label_key}: the `|| fallback` wins when the middle "
+            "operand is falsy, so it can select a different value than intended")
+
+
+def _check_unsound_conditions(docs: dict[str, dict]) -> list[dict]:
+    """Flag if: conditions that are not sound security gates (PW-COND-*).
+
+    One finding per condition location (job or step), merging every rule that
+    fires:
+    - contains()/startsWith()/endsWith() over attacker-controlled context
+      (HIGH when it gates privileged work, MEDIUM otherwise);
+    - ``cond && a || b`` ternary precedence bugs (MEDIUM);
+    - always()/!cancelled() on a step that uses secrets or uploads artifacts
+      (MEDIUM);
+    - == comparisons of attacker-controlled values as a privilege gate
+      (MEDIUM; environment-gated jobs are not flagged).
+
+    PW-09 owns dangerous contexts in run:/env: and PW-I5 owns secret
+    exposure; this family owns the if: sink. A step can carry one finding
+    from each, but within this family a vector is never counted twice.
+    """
+    entries: dict[tuple[str, str, int], dict] = {}
+    for path in sorted(docs):
+        doc = _as_dict(docs[path])
+        _collect_value_ternaries(entries, doc.get("env"), "workflow env",
+                                 path, "", -1)
+        for job_name, job_def in _iter_jobs(doc):
+            env_gated = job_def.get("environment") is not None
+            job_priv = _job_privilege_reasons(doc, job_name, job_def)
+            job_body = _condition_body(job_def.get("if"))
+            if job_body:
+                # A job-level condition also gates every step in the job.
+                priv = list(dict.fromkeys(job_priv + [
+                    reason for _idx, step in _iter_steps(job_def)
+                    for reason in _step_privilege_reasons(step)]))
+                _store_condition(
+                    entries, path, job_name, -1, job_body, priv,
+                    _condition_reasons(job_body, priv, is_step=False,
+                                       env_gated=env_gated, step_facts=[]))
+            _collect_value_ternaries(entries, job_def.get("env"), "job env",
+                                     path, job_name, -1)
+            # Reusable-workflow jobs carry with:/secrets: instead of steps.
+            _collect_value_ternaries(entries, job_def.get("with"), "job with",
+                                     path, job_name, -1)
+            _collect_value_ternaries(entries, job_def.get("secrets"),
+                                     "job secrets", path, job_name, -1)
+            for idx, step in _iter_steps(job_def):
+                step_body = _condition_body(step.get("if"))
+                if step_body:
+                    priv = list(dict.fromkeys(
+                        job_priv + _step_privilege_reasons(step)))
+                    _store_condition(
+                        entries, path, job_name, idx, step_body, priv,
+                        _condition_reasons(
+                            step_body, priv, is_step=True,
+                            env_gated=env_gated,
+                            step_facts=_step_after_failure_facts(step)))
+                _collect_value_ternaries(entries, step.get("env"), "step env",
+                                         path, job_name, idx)
+                _collect_value_ternaries(entries, step.get("with"), "step with",
+                                         path, job_name, idx)
+
+    ordered = sorted(entries.items(),
+                     key=lambda kv: (kv[0][0], kv[0][1], kv[0][2]))
+    findings: list[dict] = []
+    for i, ((path, job, step_index), entry) in enumerate(
+            ordered[:_MAX_CONDITION_FINDINGS], 1):
+        reasons = entry["reasons"]
+        severity = min((r["severity"] for r in reasons.values()),
+                       key=lambda s: _SEV_ORDER[s])
+        if not job:
+            location = path
+        else:
+            location = (f"{path}::{_clip(job)}"
+                        + (f"::step[{step_index}]" if step_index >= 0 else ""))
+        ordered_reasons = sorted(reasons.items())
+        texts = [text for _key, value in ordered_reasons
+                 for text in value["texts"]]
+        description = ("An expression used as a security decision is not "
+                       "sound. " + "  ".join(texts))
+        condition = entry["condition"]
+        evidence_parts = []
+        if condition:
+            evidence_parts.append(f"condition={_expr_display(condition)}")
+        if entry["privilege"]:
+            evidence_parts.append(
+                f"privileged=[{'; '.join(_clip(r, 300) for r in entry['privilege'])}]")
+        evidence_parts.append(
+            "reasons=" + ",".join(_clip(":".join(str(p) for p in key), 300)
+                                  for key, _value in ordered_reasons))
+        findings.append(_finding(
+            f"PW-COND-{i:03d}", severity, "script-injection",
+            f"Unsound condition: {location}",
+            description[:_MAX_CONDITION_TEXT_CHARS], location,
+            "  ".join(evidence_parts)))
+    if len(ordered) > _MAX_CONDITION_FINDINGS:
+        findings[-1]["evidence"] += (
+            f"  (finding cap {_MAX_CONDITION_FINDINGS} reached: "
+            f"{len(ordered) - _MAX_CONDITION_FINDINGS} more not reported)")
+    return findings
+
+
 def static_analysis(repo: Path) -> list[dict]:
     """Run all static checks that don't require a baseline commit."""
     docs = _load_workflow_docs(repo)
@@ -2365,6 +3269,9 @@ def static_analysis(repo: Path) -> list[dict]:
         + _check_workflow_run_chains(docs)
         + _check_artifact_credential_leaks(docs)
         + _check_cache_poisoning(docs)
+        # The condition check owns the if: sink; its reasons merge per
+        # condition and never repeat a vector PW-09/PW-I5 already classify.
+        + _check_unsound_conditions(docs)
     )
 
 
@@ -4094,7 +5001,7 @@ def main():
     sub = p.add_subparsers(dest="command", required=True)
 
     def add(name, help_):
-        return sub.add_parser(name, help=help_)
+        return sub.add_parser(name, help=help_, description=help_)
 
     def _repo_args(s, *, baseline_flag=False, sha_verify=False):
         """Add repo positional + --repo flag (positional wins if given)."""
@@ -4157,7 +5064,7 @@ def main():
     _output_args(s)
     s.set_defaults(func=cmd_pin_w)
 
-    s = add("static", "Static analysis: pull_request_target misuse, script injection, permissions, self-hosted runners, workflow_run chains, checkout credential leakage, cache poisoning.")
+    s = add("static", "Static analysis: pull_request_target misuse, script injection, permissions, secret exposure, unsound if: conditions, self-hosted runners, workflow_run chains, checkout credential leakage, cache poisoning.")
     _repo_args(s)
     _output_args(s)
     s.set_defaults(func=cmd_static_w)

@@ -16,6 +16,7 @@ CI/CD pipelines are high-value targets, given that they run with elevated permis
 | **Step fingerprinting** | Individual steps injected, removed, or silently modified between commits |
 | **pull_request_target misuse** | Workflows that check out and execute PR head code with base-branch write permissions -- the pattern behind numerous CI poisoning attacks |
 | **Script injection** | run: blocks and env: blocks that route user-controlled context values into shell commands -- both direct interpolation and the indirect env: VAR -> $VAR pattern are detected |
+| **Unsound conditions** | `if:` conditions that gate privileged work on substring tests (`contains`/`startsWith`/`endsWith`) of attacker-controlled context, ternary-style `cond && a || b` precedence bugs, `always()`/`!cancelled()` on steps that use secrets or upload artifacts, and `==` comparisons of untrusted values used as a privilege gate |
 | **Permission misconfiguration** | Missing permissions: blocks and write-all or write-scoped permissions |
 | **Secret exposure** | `secrets: inherit` (worst for a non-local reusable workflow), secrets in workflow/job-level env, secrets handed to third-party actions, and `fromJSON`/direct secret interpolation into `run:` blocks (unredacted multi-value expansion) |
 | **Mutable action pins** | uses: references not locked to a full commit SHA -- tags like v3 can be silently overwritten by a supply-chain attacker |
@@ -111,7 +112,7 @@ Static analysis with no baseline required. Audits all GitHub Actions workflow fi
 pipewatch static [--repo PATH] [--verbose] [--json]
 ```
 
-Checks: `pull_request_target` misuse, script injection, missing or overpermissioned `permissions:` blocks, secret exposure (`secrets: inherit`, overprovisioned secret `env:`, unredacted `fromJSON`/direct secrets in `run:`), self-hosted runners, unsafe `workflow_run` trigger chains, checkout credentials exposed to artifact uploads or cache saves, and cache poisoning across workflows.
+Checks: `pull_request_target` misuse, script injection, missing or overpermissioned `permissions:` blocks, secret exposure (`secrets: inherit`, overprovisioned secret `env:`, unredacted `fromJSON`/direct secrets in `run:`), unsound `if:` conditions, self-hosted runners, unsafe `workflow_run` trigger chains, checkout credentials exposed to artifact uploads or cache saves, and cache poisoning across workflows.
 
 ---
 
@@ -207,6 +208,7 @@ pipewatch init-runner [--snapshot-path PATH]
 | `PW-ART-NNN` | Checkout credentials exposed to artifact upload / cache save | HIGH |
 | `PW-CACHE-NNN` | Cache written on an untrusted trigger and restored by a privileged workflow | HIGH |
 | `PW-SEC-NNN` | Secret exposure: `secrets: inherit`, overprovisioned secret env, unredacted `fromJSON`/direct secret in `run:` | HIGH / MEDIUM |
+| `PW-COND-NNN` | Unsound condition gating privileged work (substring check, ternary, `always()`, untrusted `==`) | HIGH / MEDIUM |
 | `PW-ENV-NNN` | Runner environment drift | MEDIUM / LOW |
 | `PW-GAP-001` | No baseline configured -- nothing was compared (`non_scored` coverage gap) | INFO |
 
@@ -318,6 +320,8 @@ Use `init-runner` to add runner environment monitoring alongside the audit step.
 **Cache trust boundaries** -- GitHub scopes a cache written by a fork PR to that PR's merge ref, so a `pull_request` run cannot poison the base branch's cache; `pull_request_target`, `workflow_run`, `issue_comment` and similar base-context triggers can, and their entries are visible to release and deploy workflows. pipewatch pairs those writes with reads in privileged workflows and reports the shared key or restore-key prefix. An explicit `cache-mode: read`/`none` at job or workflow level suppresses the write; an absent or unresolved `cache-mode` is treated conservatively as writable, because pipewatch cannot see repository cache settings. Equal keys are only paired when their static path sets can share a cache version. Dynamic `${{ ... }}` key parts are compared as exact text only -- pipewatch never guesses what an expression evaluates to. See `DECISIONS.md` (PW-I4).
 
 **Secret exposure is proven, not guessed** -- the `PW-SEC-*` family only reports cases that can be decided from the workflow text: `secrets: inherit` (HIGH when the callee is not a local workflow, MEDIUM for `./.github/workflows/...`), secret reads in workflow/job-level `env:` (exported to every step in scope), secret `env:` handed to a third-party action, and `fromJSON(secrets.*)` / `fromJSON(needs.*.outputs.*)` reaching a `run:` block directly or through an env var the shell expands. A direct `${{ secrets.X }}` in `run:` is the stronger case. "Passes many secrets to a step that may not need them" is not provable statically and is deliberately not reported. A secret vector already reported as an injection vector in the same expression is not reported twice; a distinct vector in the same step still is. See `DECISIONS.md` (PW-I5).
+
+**Conditions are not a security boundary** -- an `if:` that decides whether privileged work runs is only as strong as its weakest test. The `PW-COND-*` family reports substring/prefix/suffix tests (`contains`/`startsWith`/`endsWith`) over attacker-controlled context (`github.event.*`, `github.head_ref`, `github.ref_name`, `inputs.*`) because `contains(head_ref, 'release')` also matches `release-evil` (HIGH when it gates a deploy/publish/release-like step, a step using secrets, or a job with write permissions or an environment; MEDIUM otherwise); `cond && a || b` ternary precedence bugs (the `||` fallback wins when the middle operand is falsy); after-failure conditions (`always()`, `!cancelled()`, `cancelled() == false`, `if: true`, ...) on steps that use secrets or upload artifacts (they run after failures with potentially untrusted state); and `==` comparisons of untrusted values used as a privilege gate (MEDIUM; environment-gated jobs are exempt because the environment's protection rules are the real gate). One finding is emitted per condition with every rule merged, and `PW-09`/`PW-I5` keep ownership of their `run:`/`env:` sinks -- a step can carry one finding from each family, but no vector is counted twice. The category is the registered `script-injection` slug: the untrusted value reaches executable logic (the runner evaluates the condition), the same trust failure as a shell sink. See `DECISIONS.md` (PW-I6).
 
 **Stdlib-first** -- `pyyaml` is the only dependency. The tool audits supply-chain risk and its own footprint is minimal by design.
 

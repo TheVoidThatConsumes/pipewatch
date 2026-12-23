@@ -1301,3 +1301,377 @@ close, finding cap), the measured hostile-input timing above,
 `python3 scripts/gate_report.py <report.json>` (0 blocking) on this repo.
 
 
+
+## Addendum 14 (Dec 23 2026) — PW-I6: unsound conditions (contains / ternary / always / ==)
+
+New static check `_check_unsound_conditions`, one rule family `PW-COND-*`
+emitted by `static` and `audit`. It owns the `if:` sink: a condition that
+decides whether privileged work runs is a security decision, and several
+common shapes are not sound gates.
+
+### Category (taxonomy is controller-owned)
+
+The registered `script-injection` slug was chosen over `pull-request-target`.
+The failure is the same trust failure as script injection: an
+attacker-influenced value reaches executable logic (the runner evaluates the
+condition expression), and the attacker can influence which privileged work
+runs. `pull-request-target` is narrower -- it is specifically about
+`pull_request_target` checking out PR head code -- while an unsound condition
+can gate privileged work under any trigger. `script-injection` already lists
+`pipewatch` in `used_by`, so no taxonomy change is needed; the vendored
+`categories.json` was **not** edited.
+
+### Rule semantics
+
+One finding per condition location (job `if:` -> `path::job`, step `if:` ->
+`path::job::step[n]`, workflow-level value ternary -> `path`). Every rule
+that fires is merged into that one finding; the severity is the highest
+merged reason. IDs are assigned after a deterministic sort by (path, job,
+step index), so dict order cannot change the output.
+
+1. **Substring/prefix/suffix gate (HIGH privileged, MEDIUM otherwise).**
+   `contains()`, `startsWith()` or `endsWith()` applied to attacker-controlled
+   context: `github.event.*`, `github.head_ref`, `github.ref_name` and
+   `inputs.*`. A substring test is bypassable -- `contains(head_ref,
+   'release')` also matches `release-evil` -- so it must not decide whether a
+   deploy/publish/release-like step, a step using `secrets.*`, or a job with
+   write permissions or an `environment:` runs.
+2. **Ternary precedence bug (MEDIUM).** `cond && a || b` at the same paren
+   depth: GitHub expressions have no ternary operator, so when `a` is falsy
+   the `|| b` fallback wins even if `cond` is true. Also applied to
+   `env:`/`with:` values only when the expression reads a secret or an
+   attacker-controlled context, i.e. when the fallback can change a
+   security-relevant value rather than just a string.
+3. **`always()` / `!cancelled()` after failures (MEDIUM).** On a step that
+   uses secrets or uploads artifacts (`actions/upload-artifact`): the step
+   runs after earlier failures, which may leave untrusted state behind.
+4. **`==` as a privilege gate (MEDIUM).** Comparing an attacker-controlled
+   value (`github.head_ref == 'main'`) decides privilege. Only reported when
+   the gated work is privileged; environment-gated jobs are exempt because
+   the environment's protection rules are the real gate, not the comparison.
+
+### Judgment calls
+
+- **Privilege is per gated thing.** A step condition is privileged when the
+  job has effective write permissions (job over workflow, like GitHub), an
+  `environment:`, a release trigger, a tag push, or a release/publish/deploy-
+  like job or step name, or when the step uses secrets. A job condition is
+  privileged on the same job facts plus whatever its steps need (the job
+  condition gates them too). The name heuristic is shared with the
+  cache-poisoning check (`release|publish|deploy|deployment|production`).
+- **`github.ref_name` is treated as untrusted unconditionally.** It is the
+  branch/tag name for push-like events and attacker-influenced wherever a
+  fork can choose the name; deciding per-trigger was not worth a false
+  negative. `github.ref` is deliberately *not* untrusted, so the recommended
+  `github.ref == 'refs/heads/main'` protected-branch check stays clean.
+- **`github.event.*` is broad on purpose**, per the roadmap requirement. Some
+  event fields (e.g. `github.event.repository.full_name`) are not attacker
+  shaped; the rule prefers a false positive over missing a real one.
+- **`inputs.*` is included** even though `workflow_dispatch` requires write
+  access: reusable-workflow callers and downstream dispatch can still feed
+  attacker-influenced input.
+- **Dedupe.** Within the family a vector is keyed by (rule, context) and
+  counted once -- two `contains()` on the same context are one reason, and a
+  context matched by both the substring and the equality rule keeps both
+  reasons because they are distinct facts. Across families, PW-09 owns
+  dangerous contexts in `run:`/`env:` and PW-I5 owns secret exposure; the
+  condition family owns `if:`. A step can legitimately carry one finding from
+  each (three distinct sinks), but no fact is repeated twice within PW-COND.
+  The secret/context classifiers are the same helpers those checks use.
+- **Bounded and linear.** Conditions are capped at 4096 chars; calls are
+  scanned once with a quote-aware stack; operators are split in one
+  quote-aware pass; a ternary needs `&&` then `||` at the same depth, so a
+  parenthesized `(a && b) || c` is not flagged; context tokens are capped at
+  200 chars; at most 100 findings are emitted with a truncation note on the
+  last one; descriptions are capped at 1200 chars. `_STEP_FIELDS` and
+  `hash_step()` are untouched, so baseline fingerprints do not change.
+
+### Residual risks
+
+- Static text only: whether a condition is actually attacker-reachable at run
+  time depends on triggers, branch protection and GitHub's evaluation, which
+  are not modeled beyond the privilege heuristics above.
+- `env.*` indirection is not followed: `env: {BRANCH: ${{ github.head_ref}}}`
+  then `if: contains(env.BRANCH, 'release')` is not detected.
+- `needs.*.outputs.*`, `steps.*.outputs.*` and `github.event.pull_request.labels`
+  style maintainer-controlled fields are treated as trusted or untrusted only
+  as listed; labels are currently untrusted through `github.event.*`.
+- The ternary rule is syntactic: `a && b || c` can be intentional, and a
+  parenthesized grouping is the only way to prove intent statically.
+- `always()` is only paired with secrets/artifact uploads; other
+  after-failure hazards (cleanup deleting paths, posting comments) are out of
+  scope.
+- The `==` rule does not evaluate whether the compared literal is actually a
+  protected branch name.
+
+### Version
+
+Stays 0.9.0, following the same convention as PW-I2/PW-I3/PW-I4/PW-I5.
+
+### Verified
+
+`python3 -m pytest -q` (full suite; new tests cover each rule's positive and
+negative, privileged vs unprivileged gating, the safe `github.ref ==
+'refs/heads/main'` with an environment, `startsWith` on static values,
+ternary and parenthesized-ternary, `always()` with/without secrets and with an
+artifact upload, `!cancelled()`, merged reasons for one condition, no repeated
+vector, coexistence with PW-09/PW-I5 without duplication, separate job/step
+conditions, `${{ }}` unwrapping, env-value ternaries with/without a secret,
+the finding cap, deterministic ordering, hostile-scalar bounding, and a
+schema-valid envelope with the registered category),
+`python3 pipewatch.py audit --json .` (0 findings, exit 0) and
+`python3 scripts/gate_report.py <report.json>` (0 blocking) on this repo.
+
+## Addendum 15 (Dec 23 2026) — PW-I6 review follow-up (CONCERNS)
+
+An independent review of Addendum 14 found the work sound, linear and
+deterministic but raised concerns. All are fixed in the working tree; this
+addendum supersedes the conflicting sentences in Addendum 14.
+
+### 1. Bracket-index context spellings (false negative, fixed)
+
+`github['head_ref']`, `github['ref_name']`, `github['event']['issue']['title']`
+and `inputs['version']` bypassed every context rule while the dotted form was
+flagged. `_normalize_context_access` now rewrites literal bracket keys to dot
+access before matching -- the same bracket/dot equivalence the needs-output
+matching (`_CTX_PART`) already uses -- and is quote-aware, so a bracket inside
+a string literal is never rewritten. Parametrized tests cover all four forms
+against a privileged step.
+
+### 2. Test gaps (mutation-surviving, now killed)
+
+Added tests that fail when each of these is removed: `github.ref_name` from
+the untrusted prefixes; the environment privilege reason; the release and
+tag-push privilege reasons; the job/workflow name heuristic; workflow-level
+env ternary collection; job-level env ternary collection; step `with:`
+ternary collection. Each mutation was applied in a throwaway copy and
+confirmed to turn a test red.
+
+### 3. Reusable-workflow `with:`/`secrets:` ternaries
+
+Job-level `with:` and `secrets:` mappings are now scanned like `env:` (a
+reusable-workflow job has no steps). `secrets: inherit` is a string and is
+ignored by the mapping walk. Tested for both fields.
+
+### 4. Ternary detection requires the real association
+
+`_ternary_bug` now builds the precedence tree for each paren depth
+(comparisons > `&&` > `||`, left-associative) and only reports a `||` whose
+left operand is a `&&` node. `a || b && c || d` parses as
+`(a || (b && c)) || d` and an all-literal `'x' && 'y' || 'z'` selects no
+runtime value -- neither is flagged. `cond && a || b` still is.
+
+### 5. Quote-aware context scan
+
+`_untrusted_condition_contexts` scans only unquoted spans, so
+`contains('github.event.issue.title', github.head_ref)` yields one reason
+(`github.head_ref`) instead of a bogus context with a trailing quote.
+
+### 6. Non-dict documents
+
+`_check_unsound_conditions` goes through `_as_dict` for each document, so
+`{"wf.yml": "scalar"}` returns `[]` like the other checks instead of raising
+`AttributeError`. Tested.
+
+### 7. Bounded labels
+
+Job names, step names, action refs and env/with labels are clipped to 120
+chars (`_clip`) in titles, locations and evidence; reason keys in evidence are
+clipped to 300. A 100k-char `deploy...` job name produces a finding whose
+title and evidence stay short. Tested.
+
+### 8. After-failure conditions normalized
+
+Rule 3 now evaluates the condition at after-failure time instead of matching
+the literal text `always()`/`!cancelled()`:
+
+- `always()`, `failure()`, `!cancelled()`, `cancelled() == false`,
+  `cancelled() != true` and `if: true` are after-failure-capable;
+- `always() == false`, `always() != true`, `cancelled()`, `success()` and
+  `if: false` are not;
+- an unknown result counts only when the condition mentions a status
+  function, so `always() && github.ref == ...` is flagged while a plain
+  `github.ref == ...` condition is not.
+
+The evaluation models `always()`=true, `failure()`=true, `success()`=false
+and `cancelled()`=false when an earlier step failed and the run was not
+cancelled. Edge forms are parametrized in the tests.
+
+**id-token design call:** `id-token: write` is deliberately not counted as a
+write privilege for condition gating, consistent with Addendum 6 (it grants
+no repository write access). It can mint an OIDC token, but exchanging that
+token for cloud credentials normally also involves `secrets` or an
+`environment`, both of which are privilege reasons here; a job with only
+`id-token: write` is treated as unprivileged for PW-COND and can still get a
+MEDIUM substring finding.
+
+### 9. CLI help
+
+`pipewatch static --help` now lists secret exposure and unsound `if:`
+conditions alongside the other checks.
+
+### Version
+
+Stays 0.9.0.
+
+### Verified
+
+`python3 -m pytest -q` (479 passed), the seven mutation checks above,
+`python3 pipewatch.py audit --json .` (0 findings, exit 0) and
+`python3 scripts/gate_report.py <report.json>` (0 blocking) on this repo.
+
+## Addendum 16 (Dec 23 2026) — PW-I6 second review follow-up
+
+The re-review accepted every round-1 fix (all mutations killed) but found a
+crash introduced by the ternary rewrite plus a logic bug. All are fixed in
+the working tree; this addendum supersedes the conflicting sentences in
+Addendum 15.
+
+### 1. Recursion on hostile operator chains (crash, fixed)
+
+``a && && ... `` (2000 operators, under the 4096 cap) builds a left-deep
+tree thousands of levels deep; the recursive tree walks raised
+``RecursionError`` and crashed ``pipewatch static --json``. ``_tree_has_ternary``,
+``_tree_literals_only`` and ``_eval_status_tree`` (plus the new
+``_tree_leaf_texts``/``_iter_ternary_nodes``) are now iterative explicit-stack
+walks. Hostile-chain tests cover ``&&`` and ``||`` through both ``if:`` and
+``env:`` values, and an ``always() && ...`` chain through the status
+evaluator.
+
+### 2. Prefix `!` inserted a spurious operand
+
+``_build_expr_tree`` pushed the (usually empty) chunk before a prefix ``!`` as
+an operand, so ``a && b || !c`` produced ``||(<empty>, !c)`` and lost the
+``&&`` -- no ternary finding -- and double negation evaluated wrongly
+(``!!cancelled()`` looked after-failure-capable, ``!!always()`` did not). The
+chunk before ``!`` is now skipped; ``!`` applies to the next operand.
+Tested with ``a && b || !c``, a realistic ``... || !cancelled()`` (both
+reasons merged), and ``!!cancelled()``/``!!always()``.
+
+### 3. Parenthesized comparisons in the after-failure evaluator
+
+``(always() == false)`` was flagged because only depth-0 operators were
+evaluated and the parenthesized comparison became an unknown atom. The body
+is now unwrapped with ``_strip_outer_parens`` before evaluation:
+``(always() == false)`` is not flagged, ``(cancelled() == false)`` is.
+
+### 4. Parenthesized literals in the ternary rule
+
+``_is_literal_operand`` strips enclosing parentheses, so
+``('x') && ('y') || ('z')`` is recognized as all-literal and not flagged.
+
+### 5. Boolean `if:` values
+
+Unquoted YAML ``if: true`` parses as a boolean and was dropped by
+``_condition_body``. Booleans are coerced to ``true``/``false``, so
+``if: true`` on a secrets step is after-failure-capable (and
+``if: false`` is not).
+
+### 6. Value ternaries must select something meaningful
+
+``_collect_value_ternaries`` checked the whole value, so a secret in only the
+condition (``secrets.COND && 'a' || 'b'``) flagged although the fallback
+selects plain strings. It now extracts the middle and fallback operands of
+the actual ternary node (``_ternary_selected_text``) and requires a secret or
+attacker-controlled context there. ``inputs.p && 'a' || secrets.B`` still
+flags; ``secrets.COND && 'a' || 'b'`` does not.
+
+### 7. Spaced access spellings
+
+``_normalize_context_access`` also drops whitespace around ``.``/``[``/``]``
+outside quotes, so ``github [ 'head_ref' ]`` and ``github . head_ref``
+normalize like ``github.head_ref``. Whether GitHub's own parser accepts
+that whitespace is unverified; normalization only affects matching, never
+evaluation.
+
+### 8. Count corrected
+
+Addendum 15 said 478 tests; the suite at that point was 479. Corrected.
+
+### 9. Linear parenthesis stripping
+
+``_strip_outer_parens`` rescanned the whole text per stripped pair (O(n²):
+~0.2 s for 2035 nested pairs). It now indexes matching pairs once with a
+quote-aware stack and consumes the outer pairs from the outside in -- the
+same 4078-char input takes under a millisecond. A deep-nesting correctness
+test is included.
+
+### Residual risks (added)
+
+- The after-failure evaluator models one scenario (an earlier step failed,
+  run not cancelled). Combinations with runtime contexts stay unknown and
+  are only flagged when a status function is mentioned.
+- `!` on malformed input (an operator with no following operand) is treated
+  as applying to the next operand; the tree builder is defensive rather than
+  a full expression parser.
+- Spaced access normalization is a matching convenience, not evidence that
+  GitHub evaluates it the same way.
+
+### Version
+
+Stays 0.9.0.
+
+### Verified
+
+`python3 -m pytest -q` (495 passed),
+`python3 pipewatch.py audit --json .` (0 findings, exit 0) and
+`python3 scripts/gate_report.py <report.json>` (0 blocking) on this repo.
+
+## Addendum 17 (Dec 23 2026) — PW-I6 third review follow-up
+
+The round-3 re-review confirmed every round-2 fix but found one ternary
+regression plus three notes. All are addressed; this addendum supersedes the
+conflicting sentences in Addendum 16.
+
+### 1. Parenthesized ternaries were lost (regression, fixed)
+
+`_condition_operands` attributed the final chunk to the depth *after* the
+trailing closers, so `(a && b || c)` produced a depth-1 sequence ending in
+`||` with no right operand; the tree reduced to `||(<empty>, (&& ...))` and
+the `&&`-is-the-left-operand check missed it. `_condition_levels` replaces
+that bookkeeping for the ternary rule: each parenthesized group is one
+opaque operand at its outer level and is parsed as its own sequence inside,
+so a group's trailing operand stays attached to its operator. Covered forms:
+`(a && b || c)`, `d && (a && b || c)`, `(a && b || c) && d`,
+`((a && b || c))`, and the env-value form
+`${{ (inputs.p && 'a' || secrets.B) }}`. The old depth-0 operand splitter is
+still used for the `==` rule.
+
+### 2. Dynamic bracket keys (residual, documented)
+
+`github[format('head_ref')]` is not normalized: the key is computed, and
+pipewatch does not evaluate expressions. Static literal keys
+(`github['head_ref']`) are normalized; computed ones are a residual false
+negative.
+
+### 3. Spaced status calls
+
+`_status_atom` normalizes `always ( )` to `always()` (whitespace between the
+name and empty parentheses), so `! ( always ( ) )` evaluates to false at
+after-failure time instead of being flagged. The after-failure evaluator now
+walks `_condition_levels`' outermost sequence, which also keeps a group as
+one operand.
+
+### 4. Non-string `if:` values
+
+Booleans and numbers are coerced to their expression spelling, and
+`_status_atom` applies GitHub truthiness to literals: numbers are truthy when
+non-zero, `null` is falsy, and quoted strings are truthy when non-empty.
+`if: 1` on a secrets step is therefore after-failure-capable; `if: 0` is not.
+`_step_if_false` still skips statically false steps for the other checks.
+
+### Residual risks (added)
+
+- Computed bracket keys are not normalized (item 2).
+- Truthiness of non-literal operands is unknown by design; only literals are
+  evaluated.
+
+### Version
+
+Stays 0.9.0.
+
+### Verified
+
+`python3 -m pytest -q` (505 passed),
+`python3 pipewatch.py audit --json .` (0 findings, exit 0) and
+`python3 scripts/gate_report.py <report.json>` (0 blocking) on this repo.

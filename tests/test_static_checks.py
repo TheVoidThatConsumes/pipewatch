@@ -1450,3 +1450,569 @@ def test_secret_exposure_hostile_scalar_is_bounded():
     run = "echo " + "${{ " + "fromJSON(" * 5000 + "}}"
     docs = _job_wf({"steps": [{"run": run}]})
     assert _sec_findings(docs) == []
+
+
+# ── PW-I6: unsound conditions (contains / ternary / always / ==) ────────────
+
+def _cond_wf(steps, *, on="push", job_extra=None, permissions=None,
+             env=None, path="wf.yml"):
+    job = {"runs-on": "ubuntu-latest", "steps": steps}
+    if job_extra:
+        job.update(job_extra)
+    doc = {"on": on, "jobs": {"j": job}}
+    if permissions is not None:
+        doc["permissions"] = permissions
+    if env is not None:
+        doc["env"] = env
+    return {path: doc}
+
+
+def _cond_findings(steps, **kw):
+    return pipewatch._check_unsound_conditions(_cond_wf(steps, **kw))
+
+
+def test_contains_over_untrusted_context_gating_privileged_step_is_high():
+    findings = _cond_findings([{
+        "if": "contains(github.head_ref, 'release')",
+        "uses": "softprops/action-gh-release@v1"}])
+    assert len(findings) == 1
+    f = findings[0]
+    assert f["id"] == "PW-COND-001"
+    assert f["severity"] == "HIGH"
+    assert f["category"] == "script-injection"
+    assert f["location"] == "wf.yml::j::step[0]"
+    assert "substring:github.head_ref" in f["evidence"]
+    assert "privileged=[" in f["evidence"]
+    assert "contains" in f["description"]
+
+
+def test_contains_unprivileged_is_medium():
+    findings = _cond_findings([{
+        "if": "contains(github.head_ref, 'release')", "run": "echo hi"}])
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "MEDIUM"
+    assert "privileged=[" not in findings[0]["evidence"]
+
+
+def test_starts_with_inputs_on_privileged_job_is_high():
+    docs = {"wf.yml": {
+        "on": "workflow_dispatch",
+        "permissions": {"contents": "write"},
+        "jobs": {"j": {"if": "startsWith(inputs.version, 'v')", "steps": []}},
+    }}
+    findings = pipewatch._check_unsound_conditions(docs)
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "HIGH"
+    assert findings[0]["location"] == "wf.yml::j"
+    assert "substring:inputs.version" in findings[0]["evidence"]
+
+
+def test_ends_with_event_context_flagged():
+    findings = _cond_findings([{
+        "if": "endsWith(github.event.pull_request.title, '!')",
+        "run": "echo hi"}])
+    assert len(findings) == 1
+    assert "substring:github.event.pull_request.title" in findings[0]["evidence"]
+
+
+def test_contains_static_value_not_flagged():
+    assert _cond_findings([{
+        "if": "contains('release-notes', 'release')", "run": "echo hi"}]) == []
+
+
+def test_starts_with_static_value_not_flagged():
+    for cond in ("startsWith('release-1.2', 'release')",
+                 "startsWith(github.ref, 'refs/tags/')"):
+        assert _cond_findings([{"if": cond, "run": "echo hi"}]) == [], cond
+
+
+def test_safe_ref_check_with_environment_not_flagged():
+    docs = _cond_wf([{"run": "echo hi"}], job_extra={
+        "if": "github.ref == 'refs/heads/main'", "environment": "production"})
+    assert pipewatch._check_unsound_conditions(docs) == []
+
+
+def test_equality_head_ref_gating_privileged_step_is_medium():
+    findings = _cond_findings([{
+        "if": "github.head_ref == 'main'", "run": "echo ${{ secrets.X }}"}])
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "MEDIUM"
+    assert "equality:github.head_ref" in findings[0]["evidence"]
+
+
+def test_equality_unprivileged_not_flagged():
+    assert _cond_findings([{
+        "if": "github.head_ref == 'main'", "run": "echo hi"}]) == []
+
+
+def test_equality_environment_gated_job_not_flagged():
+    docs = _cond_wf([{"run": "echo hi"}], permissions={"contents": "write"},
+                    job_extra={"if": "github.head_ref == 'main'",
+                               "environment": "production"})
+    assert pipewatch._check_unsound_conditions(docs) == []
+
+
+def test_ternary_in_if_is_medium():
+    findings = _cond_findings([{
+        "if": "github.event_name == 'push' && github.ref == 'refs/heads/main' "
+              "|| github.ref == 'refs/heads/dev'",
+        "run": "echo hi"}])
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "MEDIUM"
+    assert "ternary" in findings[0]["evidence"]
+
+
+def test_parenthesized_ternary_not_flagged():
+    assert _cond_findings([{
+        "if": "(github.event_name == 'push' && github.ref == 'refs/heads/main') "
+              "|| github.ref == 'refs/heads/dev'",
+        "run": "echo hi"}]) == []
+
+
+def test_always_with_secrets_is_medium():
+    findings = _cond_findings([{
+        "if": "always()", "run": "echo ${{ secrets.X }}"}])
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "MEDIUM"
+    assert "always" in findings[0]["evidence"]
+    assert "uses secrets" in findings[0]["description"]
+
+
+def test_always_without_secrets_or_upload_not_flagged():
+    assert _cond_findings([{"if": "always()", "run": "echo hi"}]) == []
+
+
+def test_always_with_artifact_upload_is_medium():
+    findings = _cond_findings([{
+        "if": "always()", "uses": "actions/upload-artifact@v4",
+        "with": {"path": "out"}}])
+    assert len(findings) == 1
+    assert "uploads artifacts" in findings[0]["description"]
+
+
+def test_negated_cancelled_with_secrets_is_medium():
+    findings = _cond_findings([{
+        "if": "${{ !cancelled() }}", "run": "echo ${{ secrets.X }}"}])
+    assert len(findings) == 1
+    assert "!cancelled()" in findings[0]["description"]
+
+
+def test_one_finding_per_condition_with_merged_reasons():
+    findings = _cond_findings([{
+        "if": "contains(github.head_ref, 'release') "
+              "&& github.head_ref == 'release' || always()",
+        "run": "echo ${{ secrets.X }}"}])
+    assert len(findings) == 1
+    f = findings[0]
+    assert f["severity"] == "HIGH"
+    for reason in ("substring:github.head_ref", "equality:github.head_ref",
+                   "ternary", "always"):
+        assert reason in f["evidence"], reason
+
+
+def test_same_vector_is_not_repeated_across_rules():
+    findings = _cond_findings([{
+        "if": "contains(github.head_ref, 'a') "
+              "&& contains(github.head_ref, 'b')",
+        "run": "echo hi"}])
+    assert len(findings) == 1
+    assert findings[0]["evidence"].count("substring:github.head_ref") == 1
+
+
+def test_condition_findings_do_not_duplicate_pw09_or_pwi5_facts():
+    # One step, three distinct sinks: run: injection (PW-09), a direct secret
+    # in run: (PW-I5) and always() on a secrets step (PW-COND). Each family
+    # reports its own fact exactly once.
+    docs = _cond_wf([{
+        "if": "always()",
+        "run": "echo ${{ github.head_ref }} ${{ secrets.X }}"}])
+    assert len(pipewatch._check_script_injection(docs)) == 1
+    assert len(pipewatch._check_secret_exposure(docs)) == 1
+    cond = pipewatch._check_unsound_conditions(docs)
+    assert len(cond) == 1
+    assert "always" in cond[0]["evidence"]
+
+
+def test_job_and_step_conditions_are_separate_findings():
+    docs = _cond_wf([{
+        "if": "contains(github.head_ref, 'x')", "run": "echo hi"}],
+        job_extra={"if": "contains(inputs.version, 'x')"})
+    findings = pipewatch._check_unsound_conditions(docs)
+    assert [f["location"] for f in findings] == ["wf.yml::j",
+                                                "wf.yml::j::step[0]"]
+    assert [f["id"] for f in findings] == ["PW-COND-001", "PW-COND-002"]
+
+
+def test_wrapped_expression_syntax_is_unwrapped():
+    findings = _cond_findings([{
+        "if": "${{ contains(github.event.issue.title, 'deploy') }}",
+        "run": "echo hi"}])
+    assert len(findings) == 1
+    assert findings[0]["evidence"].startswith(
+        "condition=${{ contains(github.event.issue.title, 'deploy') }}")
+
+
+def test_env_value_ternary_with_secret_flagged():
+    findings = _cond_findings([{
+        "run": "echo hi",
+        "env": {"TOKEN": "${{ inputs.prod && secrets.PROD || secrets.DEV }}"}}])
+    assert len(findings) == 1
+    assert "ternary-value:step env TOKEN" in findings[0]["evidence"]
+
+
+def test_env_value_ternary_without_secret_or_untrusted_not_flagged():
+    assert _cond_findings([{
+        "run": "echo hi",
+        "env": {"X": "${{ matrix.os && 'a' || 'b' }}"}}]) == []
+
+
+def test_condition_findings_cap():
+    cap = pipewatch._MAX_CONDITION_FINDINGS
+    steps = [{"if": f"contains(github.head_ref, 'x{i}')", "run": "echo"}
+             for i in range(cap + 1)]
+    findings = _cond_findings(steps)
+    assert len(findings) == cap
+    assert f"finding cap {cap}" in findings[-1]["evidence"]
+
+
+def test_condition_deterministic_ordering():
+    docs = {
+        "z.yml": _cond_wf([{"if": "contains(github.head_ref, 'z')",
+                            "run": "echo"}], path="z.yml")["z.yml"],
+        "a.yml": _cond_wf([{"if": "contains(github.head_ref, 'a')",
+                            "run": "echo"}], path="a.yml")["a.yml"],
+    }
+    forward = pipewatch._check_unsound_conditions(docs)
+    backward = pipewatch._check_unsound_conditions(
+        dict(reversed(list(docs.items()))))
+    assert [(f["id"], f["title"], f["evidence"]) for f in forward] == \
+        [(f["id"], f["title"], f["evidence"]) for f in backward]
+    assert [f["id"] for f in forward] == [
+        f"PW-COND-{i:03d}" for i in range(1, len(forward) + 1)]
+    assert forward[0]["location"].startswith("a.yml")
+
+
+def test_condition_hostile_scalar_is_bounded():
+    hostile = "contains(" * 400 + "github.head_ref" + ") && a || b" * 300
+    findings = _cond_findings([{"if": hostile, "run": "echo"}])
+    assert len(findings) == 1
+    assert len(findings[0]["evidence"]) < 1000
+
+
+# ── PW-I6 review follow-up ──────────────────────────────────────────────────
+
+@pytest.mark.parametrize("cond, ctx", [
+    ("contains(github['head_ref'], 'release')", "github.head_ref"),
+    ("startsWith(github['ref_name'], 'v')", "github.ref_name"),
+    ("contains(github['event']['issue']['title'], 'x')",
+     "github.event.issue.title"),
+    ("contains(inputs['version'], 'prod')", "inputs.version"),
+])
+def test_bracket_context_spellings_are_normalized(cond, ctx):
+    findings = _cond_findings(
+        [{"if": cond, "run": "echo ${{ secrets.X }}"}],
+        permissions={"contents": "write"})
+    assert len(findings) == 1, cond
+    assert findings[0]["severity"] == "HIGH", cond
+    assert f"substring:{ctx}" in findings[0]["evidence"], cond
+
+
+def test_ref_name_is_untrusted():
+    findings = _cond_findings([{
+        "if": "startsWith(github.ref_name, 'v')",
+        "uses": "softprops/action-gh-release@v1"}])
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "HIGH"
+    assert "substring:github.ref_name" in findings[0]["evidence"]
+
+
+def test_environment_alone_makes_a_condition_privileged():
+    findings = _cond_findings(
+        [{"if": "contains(github.head_ref, 'x')", "run": "echo hi"}],
+        job_extra={"environment": "production"})
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "HIGH"
+    assert "environment-gated job" in findings[0]["evidence"]
+
+
+def test_release_trigger_makes_a_condition_privileged():
+    findings = _cond_findings(
+        [{"if": "contains(github.head_ref, 'x')", "run": "echo hi"}],
+        on="release")
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "HIGH"
+    assert "release trigger" in findings[0]["evidence"]
+
+
+def test_tag_push_makes_a_condition_privileged():
+    findings = _cond_findings(
+        [{"if": "contains(github.head_ref, 'x')", "run": "echo hi"}],
+        on={"push": {"tags": ["v*"]}})
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "HIGH"
+    assert "tag push trigger" in findings[0]["evidence"]
+
+
+def test_job_name_heuristic_makes_a_condition_privileged():
+    docs = {"wf.yml": {"on": "push", "jobs": {"deploy": {
+        "runs-on": "ubuntu-latest",
+        "steps": [{"if": "contains(github.head_ref, 'x')", "run": "echo"}]}}}}
+    findings = pipewatch._check_unsound_conditions(docs)
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "HIGH"
+    assert "release/publish/deploy-like name: deploy" in findings[0]["evidence"]
+
+
+def test_workflow_name_heuristic_makes_a_condition_privileged():
+    docs = {"wf.yml": {"name": "Release pipeline", "on": "push", "jobs": {"j": {
+        "runs-on": "ubuntu-latest",
+        "steps": [{"if": "contains(github.head_ref, 'x')", "run": "echo"}]}}}}
+    findings = pipewatch._check_unsound_conditions(docs)
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "HIGH"
+    assert "release/publish/deploy-like name: Release pipeline" in findings[0]["evidence"]
+
+
+def test_workflow_env_ternary_collected():
+    findings = _cond_findings([{"run": "echo hi"}], env={
+        "A": "${{ inputs.x && secrets.PROD || 'dev' }}"})
+    assert len(findings) == 1
+    assert findings[0]["location"] == "wf.yml"
+    assert "ternary-value:workflow env A" in findings[0]["evidence"]
+
+
+def test_job_env_ternary_collected():
+    findings = _cond_findings(
+        [{"run": "echo hi"}],
+        job_extra={"env": {"B": "${{ inputs.flag && secrets.A || secrets.B }}"}})
+    assert len(findings) == 1
+    assert findings[0]["location"] == "wf.yml::j"
+    assert "ternary-value:job env B" in findings[0]["evidence"]
+
+
+def test_step_with_ternary_collected():
+    findings = _cond_findings([{
+        "run": "echo hi",
+        "with": {"x": "${{ inputs.x && 'a' || secrets.B }}"}}])
+    assert len(findings) == 1
+    assert "ternary-value:step with x" in findings[0]["evidence"]
+
+
+def test_reusable_job_with_and_secrets_ternaries_collected():
+    for field in ("with", "secrets"):
+        docs = {"wf.yml": {"on": "push", "jobs": {"call": {
+            "uses": "./.github/workflows/reusable.yml",
+            field: {"A": "${{ inputs.p && secrets.A || secrets.B }}"}}}}}
+        findings = pipewatch._check_unsound_conditions(docs)
+        assert len(findings) == 1, field
+        assert f"ternary-value:job {field} A" in findings[0]["evidence"], field
+
+
+def test_non_ternary_boolean_shapes_not_flagged():
+    # `a || b && c || d` is ((a || (b && c)) || d): the && is not the final
+    # ||'s left operand. An all-literal expression selects no runtime value.
+    for cond in ("a || b && c || d", "'x' && 'y' || 'z'"):
+        assert _cond_findings([{"if": cond, "run": "echo hi"}]) == [], cond
+
+
+def test_quoted_context_name_is_not_a_reason():
+    findings = _cond_findings([{
+        "if": "contains('github.event.issue.title', github.head_ref)",
+        "run": "echo hi"}])
+    assert len(findings) == 1
+    assert "substring:github.head_ref" in findings[0]["evidence"]
+    assert "substring:github.event.issue.title" not in findings[0]["evidence"]
+
+
+def test_non_dict_documents_are_ignored():
+    assert pipewatch._check_unsound_conditions({"wf.yml": "scalar"}) == []
+    assert pipewatch._check_unsound_conditions({"wf.yml": None}) == []
+
+
+def test_long_job_name_is_bounded():
+    long_name = "deploy" + "x" * 100_000
+    docs = {"wf.yml": {"on": "push", "jobs": {long_name: {
+        "runs-on": "ubuntu-latest",
+        "steps": [{"if": "contains(github.head_ref, 'x')", "run": "echo"}]}}}}
+    findings = pipewatch._check_unsound_conditions(docs)
+    assert len(findings) == 1
+    assert len(findings[0]["title"]) < 300
+    assert len(findings[0]["evidence"]) < 500
+
+
+@pytest.mark.parametrize("cond, flagged", [
+    ("always() == false", False),
+    ("cancelled()", False),
+    ("cancelled() == false", True),
+    ("cancelled() != true", True),
+    ("!cancelled()", True),
+    ("always()", True),
+    ("true", True),
+])
+def test_after_failure_condition_forms(cond, flagged):
+    findings = _cond_findings([{
+        "if": cond, "run": "echo ${{ secrets.X }}"}])
+    assert bool(findings) is flagged, cond
+
+
+def test_after_failure_unknown_with_status_is_flagged():
+    # always() && <runtime context> can still run after a failure.
+    findings = _cond_findings([{
+        "if": "always() && github.ref == 'refs/heads/main'",
+        "run": "echo ${{ secrets.X }}"}])
+    assert len(findings) == 1
+
+
+def test_static_help_lists_the_condition_check():
+    from conftest import run_cli
+    res = run_cli("static", "--help")
+    assert res.returncode == 0
+    assert "unsound if: conditions" in res.stdout
+    assert "secret exposure" in res.stdout
+
+
+# ── PW-I6 second review: hostile chains, unary, parens, bools, values ───────
+
+@pytest.mark.parametrize("op", ["&&", "||"])
+def test_hostile_operator_chain_does_not_recurse(op):
+    cond = "a" + op * 2000
+    assert len(cond) < pipewatch._MAX_CONDITION_CHARS
+    # if: and env: values both build and walk the same deep left-leaning tree.
+    assert isinstance(
+        pipewatch._check_unsound_conditions(
+            _cond_wf([{"if": cond, "run": "echo ${{ secrets.X }}"}])), list)
+    assert isinstance(
+        pipewatch._check_unsound_conditions(
+            _cond_wf([{"run": "echo", "env": {"X": cond}}])), list)
+
+
+def test_hostile_always_chain_does_not_recurse():
+    cond = "always()" + "&&" * 1000
+    findings = _cond_findings([{"if": cond, "run": "echo ${{ secrets.X }}"}])
+    assert len(findings) == 1
+
+
+def test_unary_not_keeps_left_operand_for_ternary():
+    findings = _cond_findings([{"if": "a && b || !c", "run": "echo hi"}])
+    assert len(findings) == 1
+    assert "ternary" in findings[0]["evidence"]
+
+
+def test_realistic_unary_cancelled_keeps_both_reasons():
+    findings = _cond_findings([{
+        "if": "contains(github.head_ref, 'x') && github.ref == 'r' "
+              "|| !cancelled()",
+        "run": "echo ${{ secrets.X }}"}])
+    assert len(findings) == 1
+    assert "ternary" in findings[0]["evidence"]
+    assert "always" in findings[0]["evidence"]
+
+
+@pytest.mark.parametrize("cond, flagged", [
+    ("!!cancelled()", False),
+    ("!!always()", True),
+])
+def test_double_negation_after_failure(cond, flagged):
+    findings = _cond_findings([{
+        "if": cond, "run": "echo ${{ secrets.X }}"}])
+    assert bool(findings) is flagged, cond
+
+
+def test_parenthesized_always_false_not_after_failure():
+    assert _cond_findings([{
+        "if": "(always() == false)",
+        "run": "echo ${{ secrets.X }}"}]) == []
+
+
+def test_parenthesized_cancelled_false_is_after_failure():
+    findings = _cond_findings([{
+        "if": "(cancelled() == false)",
+        "run": "echo ${{ secrets.X }}"}])
+    assert len(findings) == 1
+
+
+def test_parenthesized_literals_are_not_a_ternary():
+    assert _cond_findings([{
+        "if": "('x') && ('y') || ('z')", "run": "echo hi"}]) == []
+
+
+def test_boolean_true_if_is_after_failure_capable():
+    findings = _cond_findings([{
+        "if": True, "run": "echo ${{ secrets.X }}"}])
+    assert len(findings) == 1
+    assert _cond_findings([{"if": False, "run": "echo ${{ secrets.X }}"}]) == []
+
+
+def test_env_ternary_condition_only_secret_not_flagged():
+    # The secret is only the condition; the fallback selects plain strings.
+    assert _cond_findings([{
+        "run": "echo",
+        "env": {"X": "${{ secrets.COND && 'a' || 'b' }}"}}]) == []
+
+
+def test_env_ternary_fallback_secret_flagged():
+    findings = _cond_findings([{
+        "run": "echo",
+        "env": {"X": "${{ inputs.p && 'a' || secrets.B }}"}}])
+    assert len(findings) == 1
+    assert "ternary-value:step env X" in findings[0]["evidence"]
+
+
+@pytest.mark.parametrize("cond", [
+    "contains(github [ 'head_ref' ], 'x')",
+    "contains(github . head_ref, 'x')",
+])
+def test_spaced_context_access_is_normalized(cond):
+    findings = _cond_findings(
+        [{"if": cond, "run": "echo ${{ secrets.X }}"}],
+        permissions={"contents": "write"})
+    assert len(findings) == 1, cond
+    assert "substring:github.head_ref" in findings[0]["evidence"], cond
+
+
+def test_strip_outer_parens_deep_nesting():
+    text = "(" * 2035 + "always()" + ")" * 2035
+    assert pipewatch._strip_outer_parens(text) == "always()"
+
+
+# ── PW-I6 third review: parenthesized ternaries, spaced calls, numeric if ────
+
+@pytest.mark.parametrize("cond", [
+    "(a && b || c)",
+    "d && (a && b || c)",
+    "(a && b || c) && d",
+    "((a && b || c))",
+])
+def test_parenthesized_ternary_forms_flagged(cond):
+    findings = _cond_findings([{"if": cond, "run": "echo hi"}])
+    assert len(findings) == 1, cond
+    assert "ternary" in findings[0]["evidence"], cond
+
+
+def test_parenthesized_ternary_in_env_value_flagged():
+    findings = _cond_findings([{
+        "run": "echo",
+        "env": {"A": "${{ (inputs.p && 'a' || secrets.B) }}"}}])
+    assert len(findings) == 1
+    assert "ternary-value:step env A" in findings[0]["evidence"]
+
+
+def test_negated_spaced_always_is_not_after_failure():
+    # always ( ) is true, so !(always()) is false at after-failure time.
+    assert _cond_findings([{
+        "if": "! ( always ( ) )",
+        "run": "echo ${{ secrets.X }}"}]) == []
+
+
+@pytest.mark.parametrize("raw, flagged", [(1, True), (0, False), (2.5, True)])
+def test_numeric_if_uses_github_truthiness(raw, flagged):
+    findings = _cond_findings([{
+        "if": raw, "run": "echo ${{ secrets.X }}"}])
+    assert bool(findings) is flagged, raw
+
+
+def test_dynamic_bracket_key_is_a_documented_residual():
+    # Not evaluable: github[format('head_ref')] is left unnormalized.
+    assert _cond_findings([{
+        "if": "contains(github[format('head_ref')], 'x')",
+        "run": "echo hi"}]) == []

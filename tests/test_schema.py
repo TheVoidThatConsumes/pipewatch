@@ -237,3 +237,29 @@ jobs:
     assert cache[0]["severity"] == "HIGH"
     assert "pr-target.yml" in cache[0]["title"]
     assert "release.yml" in cache[0]["title"]
+
+
+def test_unsound_condition_finding_is_registered_and_schema_valid(repo):
+    write_workflow(repo, "cond.yml", """\
+name: cond
+on: pull_request_target
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: deploy
+        if: contains(github.head_ref, 'release')
+        run: echo ${{ secrets.TOKEN }}
+""")
+    res = run_cli("static", "--json", str(repo))
+    assert res.returncode == 1
+    report = json.loads(res.stdout)
+    _validate(report)
+    cond = [f for f in report["findings"] if f["id"].startswith("PW-COND-")]
+    assert len(cond) == 1
+    assert cond[0]["category"] == "script-injection"
+    assert cond[0]["category"] in _registered_categories()
+    assert cond[0]["severity"] == "HIGH"
+    assert "github.head_ref" in cond[0]["evidence"]
