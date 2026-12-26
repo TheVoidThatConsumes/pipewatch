@@ -58,9 +58,9 @@ def _scan(repo: Path, *args: str, env: dict | None = None):
 def test_signature_roundtrip_via_cli(repo, signing):
     key, allowed = signing
     _record_baseline(repo)
-    res = run_cli("sign", str(repo / ".pipewatch_baseline"), "--key", str(key))
+    res = run_cli("sign", str(repo / "pw.bsl"), "--key", str(key))
     assert res.returncode == 0, res.stderr
-    assert (repo / ".pipewatch_baseline.sig").is_file()
+    assert (repo / "pw.bsl.sig").is_file()
 
     res = _scan(repo, "--allowed-signers", str(allowed))
     assert res.returncode == 0, res.stderr
@@ -72,7 +72,7 @@ def test_default_allowed_signers_when_present(repo, signing):
     key, allowed = signing
     (repo / ".github" / "allowed_signers").write_text(allowed.read_text())
     _record_baseline(repo)
-    sign_file(key, repo / ".pipewatch_baseline")
+    sign_file(key, repo / "pw.bsl")
     res = _scan(repo)
     assert res.returncode == 0, res.stderr
 
@@ -80,7 +80,7 @@ def test_default_allowed_signers_when_present(repo, signing):
 def test_allowed_signers_env_var(repo, signing):
     key, allowed = signing
     _record_baseline(repo)
-    sign_file(key, repo / ".pipewatch_baseline")
+    sign_file(key, repo / "pw.bsl")
     res = _scan(repo, env={"PIPEWATCH_ALLOWED_SIGNERS": str(allowed)})
     assert res.returncode == 0, res.stderr
 
@@ -98,7 +98,7 @@ def test_anchor_precedence_cli_over_env_over_repo(repo, signing, tmp_path):
         f"{Path(str(other) + '.pub').read_text().strip()}\n")
     missing = tmp_path / "missing_signers"
     _record_baseline(repo)
-    sign_file(key, repo / ".pipewatch_baseline")
+    sign_file(key, repo / "pw.bsl")
 
     # CLI wins over a (missing) env anchor.
     res = _scan(repo, "--allowed-signers", str(allowed),
@@ -119,8 +119,8 @@ def test_signature_with_hmac_signed_baseline_accepted(repo, signing):
     """An HMAC-signed baseline plus a valid Ed25519 signature is accepted."""
     key, allowed = signing
     _record_baseline(repo, env={"PIPEWATCH_HMAC_KEY": "test-hmac-key"})
-    assert "hmac" in json.loads((repo / ".pipewatch_baseline").read_text())
-    sign_file(key, repo / ".pipewatch_baseline")
+    assert "hmac" in json.loads((repo / "pw.bsl").read_text())
+    sign_file(key, repo / "pw.bsl")
     res = _scan(repo, "--allowed-signers", str(allowed),
                 env={"PIPEWATCH_HMAC_KEY": "test-hmac-key"})
     assert res.returncode == 0, res.stderr
@@ -131,7 +131,7 @@ def test_signature_with_hmac_signed_baseline_accepted(repo, signing):
 def test_baseline_removes_stale_signature_and_notes_it(repo, signing):
     key, _ = signing
     _record_baseline(repo)
-    sig = sign_file(key, repo / ".pipewatch_baseline")
+    sig = sign_file(key, repo / "pw.bsl")
     assert sig.is_file()
     res = run_cli("baseline", str(repo))
     assert res.returncode == 0, res.stderr
@@ -150,8 +150,8 @@ def test_baseline_without_signature_prints_no_removal_note(repo):
 def test_tampered_baseline_refused(repo, signing):
     key, allowed = signing
     _record_baseline(repo)
-    sign_file(key, repo / ".pipewatch_baseline")
-    bf = repo / ".pipewatch_baseline"
+    sign_file(key, repo / "pw.bsl")
+    bf = repo / "pw.bsl"
     bf.write_text(bf.read_text().replace(head(repo), "0" * 40))
     res = _scan(repo, "--allowed-signers", str(allowed))
     assert res.returncode == 2
@@ -161,7 +161,7 @@ def test_tampered_baseline_refused(repo, signing):
 def test_tampered_signature_refused(repo, signing):
     key, allowed = signing
     _record_baseline(repo)
-    sig = sign_file(key, repo / ".pipewatch_baseline")
+    sig = sign_file(key, repo / "pw.bsl")
     lines = sig.read_text().splitlines()
     body = next(i for i, line in enumerate(lines)
                 if line and not line.startswith("-----"))
@@ -175,7 +175,7 @@ def test_tampered_signature_refused(repo, signing):
 def test_wrong_identity_refused(repo, signing):
     key, allowed = signing
     _record_baseline(repo)
-    sign_file(key, repo / ".pipewatch_baseline")
+    sign_file(key, repo / "pw.bsl")
     res = _scan(repo, "--allowed-signers", str(allowed),
                 "--signer-identity", "nobody@example.com")
     assert res.returncode == 2
@@ -185,7 +185,7 @@ def test_wrong_identity_refused(repo, signing):
 def test_wrong_namespace_refused(repo, signing):
     key, allowed = signing
     _record_baseline(repo)
-    sign_file(key, repo / ".pipewatch_baseline", namespace="git")
+    sign_file(key, repo / "pw.bsl", namespace="git")
     res = _scan(repo, "--allowed-signers", str(allowed))
     assert res.returncode == 2
     assert "signature verification failed" in res.stderr
@@ -194,7 +194,7 @@ def test_wrong_namespace_refused(repo, signing):
 def test_signature_replayed_from_another_baseline_refused(repo, signing):
     key, allowed = signing
     _record_baseline(repo)
-    sig = sign_file(key, repo / ".pipewatch_baseline")
+    sig = sign_file(key, repo / "pw.bsl")
     old_sig = sig.read_bytes()
     (repo / "x").write_text("x")
     commit_all(repo)
@@ -208,7 +208,7 @@ def test_signature_replayed_from_another_baseline_refused(repo, signing):
 def test_signature_without_anchor_refused(repo, signing):
     key, _ = signing
     _record_baseline(repo)
-    sign_file(key, repo / ".pipewatch_baseline")
+    sign_file(key, repo / "pw.bsl")
     res = _scan(repo, env={"PIPEWATCH_ALLOWED_SIGNERS": ""})
     assert res.returncode == 2
     assert "no allowed-signers anchor" in res.stderr
@@ -217,7 +217,7 @@ def test_signature_without_anchor_refused(repo, signing):
 def test_explicitly_configured_missing_anchor_refused(repo, signing):
     key, allowed = signing
     _record_baseline(repo)
-    sign_file(key, repo / ".pipewatch_baseline")
+    sign_file(key, repo / "pw.bsl")
     res = _scan(repo, "--allowed-signers", str(allowed) + ".missing")
     assert res.returncode == 2
     assert "does not exist" in res.stderr
@@ -253,7 +253,7 @@ def test_unsigned_without_anchor_is_unchanged(repo):
 
 def test_hmac_v2_baseline_accepted_without_signature(repo, env_key):
     _record_baseline(repo)
-    assert json.loads((repo / ".pipewatch_baseline").read_text())["hmac_version"] == 2
+    assert json.loads((repo / "pw.bsl").read_text())["hmac_version"] == 2
     res = run_cli("scan", "--json", str(repo))
     assert res.returncode == 0, res.stderr
 
@@ -263,7 +263,7 @@ def test_hmac_v1_legacy_baseline_accepted_without_signature(repo, env_key):
     ts = "2026-01-01T00:00:00+00:00"
     data = {"commit": sha, "timestamp": ts,
             "hmac": pipewatch._hmac_sign(sha, ts, "test-hmac-key")}
-    (repo / ".pipewatch_baseline").write_text(json.dumps(data))
+    (repo / "pw.bsl").write_text(json.dumps(data))
     res = run_cli("scan", "--json", str(repo))
     assert res.returncode == 0, res.stderr
     assert "legacy HMAC v1" in res.stderr
@@ -272,7 +272,7 @@ def test_hmac_v1_legacy_baseline_accepted_without_signature(repo, env_key):
 
 def test_hmac_wrong_with_key_fails(repo, env_key):
     _record_baseline(repo)
-    bf = repo / ".pipewatch_baseline"
+    bf = repo / "pw.bsl"
     data = json.loads(bf.read_text())
     data["commit"] = "0" * 40
     bf.write_text(json.dumps(data))
@@ -284,7 +284,7 @@ def test_hmac_wrong_with_key_fails(repo, env_key):
 def test_ed25519_valid_hmac_field_no_key_warns(repo, signing):
     key, allowed = signing
     _record_baseline(repo, env={"PIPEWATCH_HMAC_KEY": "test-hmac-key"})
-    sign_file(key, repo / ".pipewatch_baseline")
+    sign_file(key, repo / "pw.bsl")
     res = _scan(repo, "--allowed-signers", str(allowed),
                 env={"PIPEWATCH_HMAC_KEY": ""})
     assert res.returncode == 0, res.stderr
@@ -294,7 +294,7 @@ def test_ed25519_valid_hmac_field_no_key_warns(repo, signing):
 def test_ed25519_valid_does_not_excuse_wrong_hmac(repo, signing):
     key, allowed = signing
     _record_baseline(repo, env={"PIPEWATCH_HMAC_KEY": "right-key"})
-    sign_file(key, repo / ".pipewatch_baseline")
+    sign_file(key, repo / "pw.bsl")
     res = _scan(repo, "--allowed-signers", str(allowed),
                 env={"PIPEWATCH_HMAC_KEY": "wrong-key"})
     assert res.returncode == 2
@@ -306,7 +306,7 @@ def test_ed25519_valid_does_not_excuse_wrong_hmac(repo, signing):
 def test_missing_ssh_keygen_refuses(repo, signing, monkeypatch, capsys):
     key, allowed = signing
     _record_baseline(repo)
-    sign_file(key, repo / ".pipewatch_baseline")
+    sign_file(key, repo / "pw.bsl")
     monkeypatch.setattr(pipewatch.shutil, "which", lambda name: None)
     with pytest.raises(SystemExit) as exc:
         pipewatch.load_baseline(repo, None, allowed_signers=str(allowed))
@@ -322,7 +322,7 @@ def test_missing_ssh_keygen_refuses(repo, signing, monkeypatch, capsys):
 def test_non_regular_signature_refused(repo, signing, kind, message):
     _, allowed = signing
     _record_baseline(repo)
-    sig = repo / ".pipewatch_baseline.sig"
+    sig = repo / "pw.bsl.sig"
     if kind == "dir":
         sig.mkdir()
     elif kind == "fifo":
@@ -338,7 +338,7 @@ def test_non_regular_signature_refused(repo, signing, kind, message):
 
 
 def test_oversized_baseline_refused(repo):
-    (repo / ".pipewatch_baseline").write_bytes(
+    (repo / "pw.bsl").write_bytes(
         b"a" * (pipewatch._MAX_BASELINE_BYTES + 1))
     res = _scan(repo)
     assert res.returncode == 2
@@ -348,7 +348,7 @@ def test_oversized_baseline_refused(repo):
 def test_oversized_signature_refused(repo, signing):
     _, allowed = signing
     _record_baseline(repo)
-    (repo / ".pipewatch_baseline.sig").write_bytes(
+    (repo / "pw.bsl.sig").write_bytes(
         b"-" * (pipewatch._MAX_SIGNATURE_BYTES + 1))
     res = _scan(repo, "--allowed-signers", str(allowed))
     assert res.returncode == 2
@@ -360,7 +360,7 @@ def test_verified_bytes_are_the_parsed_bytes(repo, signing, monkeypatch):
     parsed: the one read that was verified is the one that is used."""
     key, allowed = signing
     _record_baseline(repo)
-    bf = repo / ".pipewatch_baseline"
+    bf = repo / "pw.bsl"
     original = bf.read_bytes()
     sign_file(key, bf)
     real_verify = pipewatch._verify_ssh_signature
@@ -384,7 +384,7 @@ def test_no_key_material_in_output(repo, signing):
     payload = "".join(line for line in private.splitlines()
                       if line and not line.startswith("-----"))
     _record_baseline(repo)
-    sign_out = run_cli("sign", str(repo / ".pipewatch_baseline"), "--key", str(key))
+    sign_out = run_cli("sign", str(repo / "pw.bsl"), "--key", str(key))
     scan_out = _scan(repo, "--allowed-signers", str(allowed))
     assert sign_out.returncode == 0, sign_out.stderr
     assert scan_out.returncode == 0, scan_out.stderr

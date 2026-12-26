@@ -14,6 +14,7 @@
     { "slug": "workflow-step-tampering", "description": "An individual workflow step was added, removed, or had its fingerprint changed relative to baseline.", "used_by": ["pipewatch"] },
     { "slug": "self-hosted-runner", "description": "Workflow runs on a self-hosted runner, which carries different trust assumptions than GitHub-hosted runners (persistent state, broader network/infra access, outside GitHub's isolation guarantees). Presence-based, not drift-based.", "used_by": ["pipewatch"] },
     { "slug": "config-drift", "description": "Security-sensitive configuration changed from its known-good baseline.", "used_by": ["molt", "wyrm"] },
+    { "slug": "config-format-change", "description": "A tracked configuration file changed format (e.g. a Kubernetes manifest became an nginx config) — possible evasion, since a different canonicalizer now interprets the file.", "used_by": ["molt"] },
     { "slug": "artifact-integrity", "description": "Build output does not match what the pipeline claims to have produced.", "used_by": ["molt", "pipewatch"] },
     { "slug": "known-vulnerability", "description": "Dependency has a published CVE.", "used_by": ["vsac", "pipewatch"] },
     { "slug": "actively-exploited", "description": "Vulnerability confirmed under active exploitation (e.g. CISA KEV).", "used_by": ["vsac"] },

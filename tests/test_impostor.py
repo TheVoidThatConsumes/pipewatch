@@ -426,7 +426,7 @@ def test_audit_end_to_end_conf_and_imp(repo, monkeypatch, capsys):
     import argparse
     from conftest import head
 
-    (repo / ".pipewatch_baseline").write_text(head(repo) + "\n")
+    (repo / "pw.bsl").write_text(head(repo) + "\n")
     write_workflow(repo, "zzz-alpha.yml", (
         "on: push\npermissions: read-all\njobs:\n  j:\n"
         "    runs-on: ubuntu-latest\n    steps:\n"
@@ -469,7 +469,7 @@ def test_ambient_github_token_does_not_trigger_network(repo, monkeypatch):
     from conftest import head
 
     _sha_workflow(repo)
-    (repo / ".pipewatch_baseline").write_text(head(repo) + "\n")
+    (repo / "pw.bsl").write_text(head(repo) + "\n")
     monkeypatch.setenv("GITHUB_TOKEN", "ambient-token")
 
     def boom(*args, **kwargs):

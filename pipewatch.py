@@ -39,7 +39,8 @@ from yaml.events import AliasEvent
 
 __version__ = "0.9.0"
 
-_BASELINE_FILE = ".pipewatch_baseline"
+_BASELINE_FILE = "pw.bsl"
+_OLD_BASELINE_FILE = ".pipewatch_baseline"
 _BASELINE_SIG_FILE = _BASELINE_FILE + ".sig"
 _ALLOWED_SIGNERS_ENV = "PIPEWATCH_ALLOWED_SIGNERS"
 _DEFAULT_ALLOWED_SIGNERS = Path(".github") / "allowed_signers"
@@ -5881,6 +5882,14 @@ def save_baseline(repo: Path, commit: str) -> None:
     else:
         text = commit + "\n"
     _atomic_write_text(repo / _BASELINE_FILE, text)
+    # Phase-1 rename migration: prompt removal of the legacy name so the
+    # repository converges on pw.bsl. Reading the old name still works, but
+    # a fresh write lands only on the new name.
+    legacy = repo / _OLD_BASELINE_FILE
+    if os.path.lexists(legacy):
+        print("note: legacy baseline .pipewatch_baseline still present; "
+              "rename it to pw.bsl (or remove it) — the new name now wins",
+              file=sys.stderr)
     # A new baseline invalidates any old detached signature; keeping it would
     # guarantee the next load fails verification. Drop it and say so, so the
     # operator knows to re-sign.
@@ -6091,19 +6100,33 @@ def _check_baseline_signature(
     return True
 
 
+def _resolve_baseline_path(repo: Path) -> Optional[Path]:
+    """Resolve the baseline path with a Phase-1 rename migration.
+
+    New path (`pw.bsl`) takes precedence; the old name (`.pipewatch_baseline`)
+    still loads with a deprecation note so existing repositories keep working.
+    Returns None when neither exists.
+    """
+    new_path = repo / _BASELINE_FILE
+    if os.path.lexists(new_path):
+        return new_path
+    old_path = repo / _OLD_BASELINE_FILE
+    if os.path.lexists(old_path):
+        print("note: baseline renamed from .pipewatch_baseline to pw.bsl",
+              file=sys.stderr)
+        return old_path
+    return None
+
+
 def load_baseline(repo: Path, override: Optional[str],
                   allowed_signers: Optional[str] = None,
                   signer_identity: Optional[str] = None,
                   require_signature: bool = False) -> str:
     if override:
         return override
-    bf = repo / _BASELINE_FILE
-    try:
-        bf.lstat()
-    except FileNotFoundError:
+    bf = _resolve_baseline_path(repo)
+    if bf is None:
         _die("no baseline set. Run `pipewatch baseline` first.")
-    except OSError as e:
-        _die(f"cannot stat baseline file {bf}: {e.strerror or e}")
     # One read: the same bytes are signature-verified and then parsed.
     raw = _read_bounded_regular(bf, _MAX_BASELINE_BYTES, "baseline file")
     sig_verified = _check_baseline_signature(
@@ -6510,7 +6533,7 @@ def _resolve_baseline(repo: Path, override: Optional[str], as_json: bool,
     exit loudly in both modes (exit 2) — tamper suspicion must never be
     demoted to a coverage-gap finding.
     """
-    if override or os.path.lexists(repo / _BASELINE_FILE):
+    if override or _resolve_baseline_path(repo) is not None:
         return _resolve_baseline_commit(repo, load_baseline(
             repo, override, allowed_signers=allowed_signers,
             signer_identity=signer_identity,

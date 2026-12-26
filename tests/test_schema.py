@@ -123,7 +123,7 @@ def test_real_static_envelope_is_schema_valid(repo):
 def test_real_audit_envelope_is_schema_valid(repo):
     _rich_repo(repo)
     sha = head(repo)
-    (repo / ".pipewatch_baseline").write_text(sha + "\n")
+    (repo / "pw.bsl").write_text(sha + "\n")
     res = run_cli("audit", "--json", str(repo))
     assert res.returncode == 1
     report = json.loads(res.stdout)

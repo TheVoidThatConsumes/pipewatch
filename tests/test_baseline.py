@@ -26,27 +26,43 @@ def test_baseline_cli_unborn_repo_writes_nothing(tmp_path):
     res = run_cli("baseline", str(r))
     assert res.returncode == 2
     assert "could not determine HEAD" in res.stderr
-    assert not (r / ".pipewatch_baseline").exists()
+    assert not (r / "pw.bsl").exists()
 
 
 @pytest.mark.parametrize("bad", ["HEAD", "main", "5ef9665", "not-a-sha", "--output=/tmp/x"])
 def test_baseline_commit_requires_full_sha(repo, bad):
     res = run_cli("baseline", str(repo), "--commit", bad)
     assert res.returncode == 2
-    assert not (repo / ".pipewatch_baseline").exists()
+    assert not (repo / "pw.bsl").exists()
 
 
 def test_baseline_commit_full_sha_accepted(repo):
     sha = head(repo)
     res = run_cli("baseline", str(repo), "--commit", sha)
     assert res.returncode == 0
-    assert (repo / ".pipewatch_baseline").read_text().strip() == sha
+    assert (repo / "pw.bsl").read_text().strip() == sha
+
+
+def test_load_baseline_dual_read_legacy_name(repo, capsys):
+    """Phase-1 migration: the legacy .pipewatch_baseline still loads, with a note."""
+    sha = head(repo)
+    (repo / ".pipewatch_baseline").write_text(sha + "\n")
+    assert pipewatch.load_baseline(repo, None).strip() == sha
+    assert "renamed from .pipewatch_baseline to pw.bsl" in capsys.readouterr().err
+
+
+def test_load_baseline_new_wins_over_legacy(repo):
+    """New name takes precedence when both are present."""
+    sha = head(repo)
+    (repo / ".pipewatch_baseline").write_text("deadbeef" + "0" * 32 + "\n")
+    (repo / "pw.bsl").write_text(sha + "\n")
+    assert pipewatch.load_baseline(repo, None).strip() == sha
 
 
 def test_option_injection_via_baseline_file(repo, tmp_path):
     victim = tmp_path / "victim.txt"
     victim.write_text("IMPORTANT DATA\n")
-    (repo / ".pipewatch_baseline").write_text(f"--output={victim}\n")
+    (repo / "pw.bsl").write_text(f"--output={victim}\n")
 
     res = run_cli("audit", "--json", str(repo))
 
@@ -87,7 +103,7 @@ def test_hmac_baseline_replay_from_orphan_history_rejected(repo, env_key):
 
 def test_baseline_tamper_rejected(repo, env_key, monkeypatch):
     run_cli("baseline", str(repo))
-    bf = repo / ".pipewatch_baseline"
+    bf = repo / "pw.bsl"
     data = json.loads(bf.read_text())
     data["commit"] = "0" * 40
     bf.write_text(json.dumps(data))
@@ -100,7 +116,7 @@ def test_baseline_tamper_rejected(repo, env_key, monkeypatch):
 
 
 def test_plain_baseline_refused_when_key_set(repo, env_key):
-    (repo / ".pipewatch_baseline").write_text(head(repo) + "\n")
+    (repo / "pw.bsl").write_text(head(repo) + "\n")
     res = run_cli("scan", "--json", str(repo))
     assert res.returncode == 2
     assert "not in" in res.stderr and "signed JSON" in res.stderr
@@ -108,7 +124,7 @@ def test_plain_baseline_refused_when_key_set(repo, env_key):
 
 def test_short_hex_baseline_resolves_to_full_sha(repo):
     sha = head(repo)
-    (repo / ".pipewatch_baseline").write_text(sha[:7] + "\n")
+    (repo / "pw.bsl").write_text(sha[:7] + "\n")
     res = run_cli("scan", "--json", str(repo))
     assert res.returncode == 0, res.stderr
     report = json.loads(res.stdout)
@@ -117,14 +133,14 @@ def test_short_hex_baseline_resolves_to_full_sha(repo):
 
 @pytest.mark.parametrize("content", ["[]\n", "{}\n", '{"commit": 123}\n', "   \n", "zzzzzz\n"])
 def test_malformed_baseline_rejected_cleanly(repo, content):
-    (repo / ".pipewatch_baseline").write_text(content)
+    (repo / "pw.bsl").write_text(content)
     res = run_cli("scan", "--json", str(repo))
     assert res.returncode == 2
     assert "Traceback" not in res.stderr
 
 
 def test_nonexistent_baseline_commit_rejected(repo):
-    (repo / ".pipewatch_baseline").write_text("deadbeef" + "0" * 32 + "\n")
+    (repo / "pw.bsl").write_text("deadbeef" + "0" * 32 + "\n")
     res = run_cli("scan", "--json", str(repo))
     assert res.returncode == 2
     assert "does not exist" in res.stderr
@@ -133,7 +149,7 @@ def test_nonexistent_baseline_commit_rejected(repo):
 def test_baseline_symlink_does_not_leak_content(repo, tmp_path):
     secret = tmp_path / "secret.txt"
     secret.write_text("TOPSECRET-abcdef")
-    (repo / ".pipewatch_baseline").symlink_to(secret)
+    (repo / "pw.bsl").symlink_to(secret)
     res = run_cli("scan", "--json", str(repo))
     assert res.returncode == 2
     assert "TOPSECRET" not in res.stderr
@@ -142,7 +158,7 @@ def test_baseline_symlink_does_not_leak_content(repo, tmp_path):
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no mkfifo on this platform")
 def test_baseline_fifo_does_not_block(repo):
-    os.mkfifo(repo / ".pipewatch_baseline")
+    os.mkfifo(repo / "pw.bsl")
     res = run_cli("scan", "--json", str(repo))
     assert res.returncode == 2
     assert "regular file" in res.stderr
@@ -159,7 +175,7 @@ def test_save_baseline_is_atomic_on_failure(repo, monkeypatch):
     with pytest.raises(OSError):
         pipewatch.save_baseline(repo, "b" * 40)
 
-    assert (repo / ".pipewatch_baseline").read_text().strip() == old
+    assert (repo / "pw.bsl").read_text().strip() == old
     leftovers = [p.name for p in repo.iterdir() if p.name.endswith(".tmp")]
     assert leftovers == []
 
@@ -168,7 +184,7 @@ def test_save_baseline_refuses_non_sha(repo):
     with pytest.raises(SystemExit) as exc:
         pipewatch.save_baseline(repo, "HEAD")
     assert exc.value.code == 2
-    assert not (repo / ".pipewatch_baseline").exists()
+    assert not (repo / "pw.bsl").exists()
 
 
 def test_missing_baseline_json_is_coverage_gap(repo):
@@ -212,7 +228,7 @@ def _findings_for(report, rel):
 
 def test_scan_yaml_limit_refusal_is_coverage_gap(repo):
     write_workflow(repo, "big.yml", "a: [" + ",".join(["1"] * 25_000) + "]\n")
-    (repo / ".pipewatch_baseline").write_text(head(repo) + "\n")
+    (repo / "pw.bsl").write_text(head(repo) + "\n")
     res = run_cli("scan", "--json", str(repo))
     report = json.loads(res.stdout)
     hits = _findings_for(report, ".github/workflows/big.yml")
@@ -222,7 +238,7 @@ def test_scan_yaml_limit_refusal_is_coverage_gap(repo):
 
 def test_audit_yaml_limit_refusal_is_one_coverage_gap_no_fallback(repo):
     write_workflow(repo, "big.yml", "a: [" + ",".join(["1"] * 25_000) + "]\n")
-    (repo / ".pipewatch_baseline").write_text(head(repo) + "\n")
+    (repo / "pw.bsl").write_text(head(repo) + "\n")
     res = run_cli("audit", "--json", str(repo))
     report = json.loads(res.stdout)
     hits = _findings_for(report, ".github/workflows/big.yml")
@@ -233,7 +249,7 @@ def test_audit_yaml_limit_refusal_is_one_coverage_gap_no_fallback(repo):
 
 def test_scan_invalid_yaml_is_coverage_gap_not_fallback(repo):
     write_workflow(repo, "broken.yml", "on: [push\n  jobs: {\n")
-    (repo / ".pipewatch_baseline").write_text(head(repo) + "\n")
+    (repo / "pw.bsl").write_text(head(repo) + "\n")
     res = run_cli("scan", "--json", str(repo))
     report = json.loads(res.stdout)
     hits = _findings_for(report, ".github/workflows/broken.yml")
@@ -250,7 +266,7 @@ def test_shallow_clone_ancestry_error_mentions_shallow(tmp_path):
     git(origin, "add", "-A")
     git(origin, "commit", "-qm", "one")
     first = head(origin)
-    (origin / ".pipewatch_baseline").write_text(first + "\n")
+    (origin / "pw.bsl").write_text(first + "\n")
     git(origin, "add", "-A")
     git(origin, "commit", "-qm", "two")
 
@@ -270,7 +286,7 @@ def test_shallow_clone_ancestry_error_mentions_shallow(tmp_path):
 def test_hmac_v2_roundtrip(repo, env_key):
     res = run_cli("baseline", str(repo))
     assert res.returncode == 0
-    data = json.loads((repo / ".pipewatch_baseline").read_text())
+    data = json.loads((repo / "pw.bsl").read_text())
     assert data["hmac_version"] == 2
     res = run_cli("scan", "--json", str(repo))
     assert res.returncode == 0, res.stderr
@@ -284,7 +300,7 @@ def test_hmac_v2_roundtrip(repo, env_key):
 ])
 def test_hmac_v2_covers_every_field(repo, env_key, field, value):
     run_cli("baseline", str(repo))
-    bf = repo / ".pipewatch_baseline"
+    bf = repo / "pw.bsl"
     data = json.loads(bf.read_text())
     data[field] = value
     bf.write_text(json.dumps(data))
@@ -295,7 +311,7 @@ def test_hmac_v2_covers_every_field(repo, env_key, field, value):
 
 def test_hmac_v2_rejects_unsupported_version(repo, env_key):
     run_cli("baseline", str(repo))
-    bf = repo / ".pipewatch_baseline"
+    bf = repo / "pw.bsl"
     data = json.loads(bf.read_text())
     data["hmac_version"] = 3
     bf.write_text(json.dumps(data))
@@ -309,7 +325,7 @@ def test_legacy_v1_baseline_accepted_with_deprecation_warning(repo, env_key):
     ts = "2026-01-01T00:00:00+00:00"
     data = {"commit": sha, "timestamp": ts,
             "hmac": pipewatch._hmac_sign(sha, ts, "test-hmac-key")}
-    (repo / ".pipewatch_baseline").write_text(json.dumps(data))
+    (repo / "pw.bsl").write_text(json.dumps(data))
     res = run_cli("scan", "--json", str(repo))
     assert res.returncode == 0, res.stderr
     assert "legacy HMAC v1" in res.stderr
@@ -323,7 +339,7 @@ def test_legacy_v1_tamper_still_rejected(repo, env_key):
     data = {"commit": sha, "timestamp": ts,
             "hmac": pipewatch._hmac_sign(sha, ts, "test-hmac-key")}
     data["timestamp"] = "1999-01-01T00:00:00+00:00"
-    (repo / ".pipewatch_baseline").write_text(json.dumps(data))
+    (repo / "pw.bsl").write_text(json.dumps(data))
     res = run_cli("scan", "--json", str(repo))
     assert res.returncode == 2
     assert "HMAC verification failed" in res.stderr
